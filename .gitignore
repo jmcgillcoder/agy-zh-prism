@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+cloud-sync.json
+account-ledger.json
+.wrangler/
+.dev.vars

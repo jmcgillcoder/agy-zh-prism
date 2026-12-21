@@ -1,0 +1,530 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { translateText } from '../src/zh-dict.mjs';
+import { buildClientScript } from '../src/client-runtime.mjs';
+import { computePatchedArgs, computeRestoredArgs } from '../src/shortcut-win.mjs';
+import {
+  extractCascadeIdFromUrl,
+  parseDurationSec,
+  summarizeGeneratorMetadata,
+  summarizeQuotaSummary,
+} from '../src/telemetry.mjs';
+import {
+  applyLedgerOps,
+  collectUpcomingResets,
+  computeFamilyUsablePct,
+  deriveBucketState,
+  loadLedger,
+  maskEmail,
+  rankAccounts,
+  saveLedger,
+  upsertAccountFromSnapshot,
+} from '../src/account-ledger.mjs';
+
+test('Antigravity plugin.json and sidecar.json manifests are valid', () => {
+  const pluginJson = JSON.parse(fs.readFileSync(path.resolve('plugin.json'), 'utf8'));
+  const sidecarJson = JSON.parse(
+    fs.readFileSync(path.resolve('sidecars/daemon/sidecar.json'), 'utf8'),
+  );
+  assert.equal(pluginJson.name, 'agy-zh-prism');
+  assert.equal(fs.existsSync(path.resolve(pluginJson.logo)), true);
+  assert.equal(sidecarJson.command, 'node');
+  assert.equal(
+    fs.existsSync(path.resolve('sidecars/daemon', sidecarJson.args[0])),
+    true,
+  );
+});
+
+test('exact and pattern Chinese translations work and preserve whitespace', () => {
+  assert.equal(translateText('Settings'), '设置');
+  assert.equal(translateText('  New Conversation  '), '  新建会话  ');
+  assert.equal(translateText('Thought for 12s'), '已思考 12 秒');
+  assert.equal(translateText('Thought for 1m 20s'), '已思考 1 分 20 秒');
+  assert.equal(translateText('Worked for 4m'), '已运行 4 分钟');
+  assert.equal(translateText('Turn 3 of 7'), '第 3 / 7 轮');
+  assert.equal(translateText('4/4 steps. Show plan'), '4/4 个步骤。查看计划');
+  assert.equal(translateText('Cancel (Ctrl+D)'), '取消 (Ctrl+D)');
+  assert.equal(
+    translateText('Ask anything, @ to mention, / for actions'),
+    '随便问点什么，输入 @ 引用，输入 / 触发操作',
+  );
+  assert.equal(translateText('Plan, 2 of 3 steps done'), '计划：已完成 2 / 3 个步骤');
+});
+
+test('code paths, URLs, and Chinese strings are skipped safely', () => {
+  assert.equal(translateText('https://github.com/RMvdesi/obsidian-prism'), null);
+  assert.equal(translateText('C:\\Users\\machine\\AppData\\Roaming'), null);
+  assert.equal(translateText('settings.json'), null);
+  assert.equal(translateText('已经是中文'), null);
+});
+
+test('shortcut argument patch and restore are idempotent', () => {
+  assert.equal(computePatchedArgs(''), '--remote-debugging-port=0');
+  assert.equal(
+    computePatchedArgs('--foo=1'),
+    '--foo=1 --remote-debugging-port=0',
+  );
+  assert.equal(
+    computePatchedArgs('--remote-debugging-port=0'),
+    '--remote-debugging-port=0',
+  );
+  assert.equal(
+    computePatchedArgs('--remote-debugging-port=0'),
+    '--remote-debugging-port=0',
+  );
+  assert.equal(
+    computeRestoredArgs('--foo=1 --remote-debugging-port=0 --bar'),
+    '--foo=1 --bar',
+  );
+  assert.equal(computeRestoredArgs('--remote-debugging-port=0'), '');
+});
+
+test('client payload compiles cleanly and contains zero innerHTML usage', () => {
+  const code = buildClientScript();
+  assert.equal(code.includes('innerHTML'), false);
+  assert.doesNotThrow(() => new Function(code));
+});
+
+function createMockDom() {
+  const byId = new Map();
+
+  class MockNode {
+    constructor(nodeType, tagName = null) {
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.attrs = new Map();
+      this.style = {};
+      this.listeners = new Map();
+      this.isConnected = true;
+      this.className = '';
+      this.id = '';
+      this.title = '';
+      this.nodeValue = '';
+      this.textContent = '';
+    }
+
+    remove() {
+      if (this.id) byId.delete(this.id);
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+      this.isConnected = false;
+    }
+
+    appendChild(child) {
+      child.parentNode = this;
+      this.childNodes.push(child);
+      if (child.id) byId.set(child.id, child);
+      return child;
+    }
+
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === 'id') {
+        this.id = String(v);
+        byId.set(this.id, this);
+      }
+      if (k === 'title') this.title = String(v);
+    }
+
+    getAttribute(k) {
+      if (k === 'title' && this.title) return this.title;
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+
+    click() {
+      for (const fn of this.listeners.get('click') || []) fn();
+    }
+  }
+
+  const head = new MockNode(1, 'HEAD');
+  const body = new MockNode(1, 'BODY');
+  const html = new MockNode(1, 'HTML');
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const storage = new Map();
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    documentElement: html,
+    head,
+    body,
+    createElement: (tag) => new MockNode(1, tag.toUpperCase()),
+    createTextNode: (val) => {
+      const n = new MockNode(3);
+      n.nodeValue = val;
+      return n;
+    },
+    getElementById: (id) => byId.get(id) || null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const win = {
+    document: doc,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  return { doc, win, MockNode };
+}
+
+test('client runtime translates UI, skips code blocks, and restores 100% losslessly', () => {
+  const { doc, win } = createMockDom();
+
+  const btn = doc.createElement('button');
+  const btnText = doc.createTextNode('New Conversation');
+  btn.appendChild(btnText);
+  doc.body.appendChild(btn);
+
+  const input = doc.createElement('input');
+  input.setAttribute('placeholder', 'Ask anything...');
+  doc.body.appendChild(input);
+
+  const codeBlock = doc.createElement('code');
+  const codeText = doc.createTextNode('Settings');
+  codeBlock.appendChild(codeText);
+  doc.body.appendChild(codeBlock);
+
+  const responseWrap = doc.createElement('div');
+  responseWrap.setAttribute('data-testid', 'agent-response');
+  const proseWrap = doc.createElement('div');
+  proseWrap.className = 'text-base select-text';
+  const proseText = doc.createTextNode('Settings');
+  proseWrap.appendChild(proseText);
+  responseWrap.appendChild(proseWrap);
+  doc.body.appendChild(responseWrap);
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    globalThis: null,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+
+  const sampleMetrics = {
+    ok: true,
+    updatedAt: Date.now(),
+    cascadeId: '9bca320a-68ae-4d26-9570-1c7e3660b1b7',
+    usage: {
+      calls: 2,
+      modelDisplayName: 'Gemini Neon (High)',
+      responseModel: 'gemini-4-neon',
+      lastTokPerSec: 115.9,
+      avgTokPerSec: 102.4,
+      lastTtftSec: 2.5,
+      lastStreamSec: 6.7,
+      lastOutputTokens: 776,
+      lastThinkingTokens: 265,
+      lastResponseTokens: 511,
+      lastCacheHitRate: 95.6,
+      contextUsed: 202919,
+      contextMax: 512000,
+      contextPct: 39.6,
+      totalInputTokens: 12000,
+      totalCacheReadTokens: 300000,
+      totalOutputTokens: 1500,
+      totalThinkingTokens: 500,
+      totalResponseTokens: 1000,
+      avgCacheHitRate: 96.2,
+    },
+    quota: {
+      planName: 'Pro',
+      activeFamily: 'gemini',
+      activeQuota: {
+        id: 'gemini',
+        label: 'Gemini',
+        fiveHour: { remainingPct: 58.1, resetTime: null },
+        weekly: { remainingPct: 35.4, resetTime: null },
+      },
+      groups: [
+        {
+          id: 'gemini',
+          label: 'Gemini',
+          fiveHour: { remainingPct: 58.1, resetTime: null },
+          weekly: { remainingPct: 35.4, resetTime: null },
+        },
+        {
+          id: 'claude_gpt',
+          label: 'Claude / GPT',
+          fiveHour: { remainingPct: 100, resetTime: null },
+          weekly: { remainingPct: 100, resetTime: null },
+        },
+      ],
+    },
+  };
+
+  const script = buildClientScript({ initialMetrics: sampleMetrics });
+  const res = vm.runInContext(script, sandbox);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.stats.lastTokPerSec, 115.9);
+  assert.equal(res.stats.contextPct, 39.6);
+  assert.equal(btnText.nodeValue, '新建会话');
+  assert.equal(input.getAttribute('placeholder'), '随便问点什么...');
+  assert.equal(codeText.nodeValue, 'Settings');
+  assert.equal(proseText.nodeValue, 'Settings');
+
+  const pill = doc.getElementById('agy-zh-pill-v1');
+  const mBtn = doc.getElementById('agy-zh-metrics-btn-v1');
+  const pop = doc.getElementById('agy-zh-popover-v1');
+  assert.ok(pill, 'floating toggle pill should be mounted');
+  assert.ok(mBtn, 'metrics bar trigger should be mounted');
+  assert.ok(pop, 'metrics popover should be mounted');
+
+  mBtn.click();
+  assert.equal(pop.style.display, 'block');
+  assert.ok(pop.childNodes.length >= 4);
+
+  // Toggle OFF -> 100% lossless restore
+  pill.click();
+  assert.equal(btnText.nodeValue, 'New Conversation');
+  assert.equal(input.getAttribute('placeholder'), 'Ask anything...');
+  assert.equal(sandbox.__AGY_ZH__.isEnabled(), false);
+
+  // Toggle ON -> re-applies Chinese
+  pill.click();
+  assert.equal(btnText.nodeValue, '新建会话');
+  assert.equal(input.getAttribute('placeholder'), '随便问点什么...');
+
+  // Dispose -> restores text & removes dock, popover, and style
+  sandbox.__AGY_ZH__.dispose();
+  assert.equal(btnText.nodeValue, 'New Conversation');
+  assert.equal(input.getAttribute('placeholder'), 'Ask anything...');
+  assert.equal(doc.getElementById('agy-zh-dock-v1'), null);
+  assert.equal(doc.getElementById('agy-zh-popover-v1'), null);
+  assert.equal(doc.getElementById('agy-zh-style-v1'), null);
+  assert.equal(sandbox.__AGY_ZH__, undefined);
+});
+
+test('telemetry summarizers calculate tok/s, context %, cache hit %, and quota groups accurately', () => {
+  assert.equal(parseDurationSec('6.5s'), 6.5);
+  assert.equal(parseDurationSec('450ms'), 0.45);
+  assert.equal(
+    extractCascadeIdFromUrl('http://127.0.0.1:34674/c/9bca320a-68ae-4d26-9570-1c7e3660b1b7?project=1'),
+    '9bca320a-68ae-4d26-9570-1c7e3660b1b7',
+  );
+
+  const summary = summarizeGeneratorMetadata([
+    {
+      chatModel: {
+        model: 'MODEL_M1',
+        modelDisplayName: 'Gemini Neon (High)',
+        responseModel: 'gemini-4-neon',
+        timeToFirstToken: '2.5s',
+        streamingDuration: '5.0s',
+        usage: {
+          inputTokens: '1000',
+          cacheReadTokens: '9000',
+          outputTokens: '500',
+          thinkingOutputTokens: '200',
+          responseOutputTokens: '300',
+        },
+        chatStartMetadata: {
+          contextWindowMetadata: {
+            estimatedTokensUsed: 256000,
+            maxContextTokens: 512000,
+          },
+        },
+      },
+    },
+  ]);
+
+  assert.equal(summary.calls, 1);
+  assert.equal(summary.lastTokPerSec, 100);
+  assert.equal(summary.avgTokPerSec, 100);
+  assert.equal(summary.lastTtftSec, 2.5);
+  assert.equal(summary.lastCacheHitRate, 90);
+  assert.equal(summary.contextPct, 50);
+
+  const quota = summarizeQuotaSummary(
+    {
+      response: {
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.3538, resetTime: '2026-12-26T21:51:51Z' },
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.5811, resetTime: '2026-12-21T17:43:03Z' },
+            ],
+          },
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 1 },
+              { bucketId: '3p-5h', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+    { userStatus: { planStatus: { planInfo: { planName: 'Pro' } } } },
+    'Gemini Neon (High)',
+  );
+
+  assert.equal(quota.planName, 'Pro');
+  assert.equal(quota.groups.length, 2);
+  assert.equal(quota.groups[0].label, 'Gemini');
+  assert.equal(quota.groups[0].fiveHour.remainingPct, 58.1);
+  assert.equal(quota.groups[0].weekly.remainingPct, 35.4);
+  assert.equal(quota.groups[1].label, 'Claude / GPT');
+  assert.equal(quota.groups[1].fiveHour.remainingPct, 100);
+  assert.equal(quota.groups[1].weekly.remainingPct, 100);
+});
+
+test('account ledger projects recovery, ranks by min(5h, weekly), and persists ops atomically', () => {
+  assert.equal(maskEmail('alice@gmail.com'), 'al***@gmail.com');
+
+  const t0 = Date.parse('2026-12-21T10:00:00.000Z');
+  const tResetPassed = Date.parse('2026-12-21T15:00:00.000Z');
+  const recovered = deriveBucketState(
+    { remainingPct: 20, resetTime: '2026-12-21T13:00:00.000Z' },
+    new Date(t0).toISOString(),
+    tResetPassed,
+  );
+  assert.equal(recovered.state, 'recovered');
+  assert.equal(recovered.effectivePct, 100);
+  assert.equal(recovered.recordedPct, 20);
+
+  const bottleneck = computeFamilyUsablePct(
+    {
+      fiveHour: { remainingPct: 100, resetTime: null },
+      weekly: { remainingPct: 12, resetTime: '2026-12-26T10:00:00.000Z' },
+    },
+    new Date(t0).toISOString(),
+    t0 + 60000,
+  );
+  assert.equal(bottleneck, 12);
+
+  const tmpPath = path.join(os.tmpdir(), `agy-ledger-test-${Date.now()}.json`);
+  try {
+    const ledger = loadLedger(tmpPath);
+    upsertAccountFromSnapshot(ledger, {
+      updatedAt: t0,
+      cascadeId: 'conv-1',
+      account: { email: 'low@example.com', name: 'Low' },
+      usage: {
+        calls: 5,
+        totalInputTokens: 10000,
+        totalCacheReadTokens: 90000,
+        totalOutputTokens: 2000,
+        totalThinkingTokens: 600,
+        totalSpeedOutput: 2000,
+        totalSpeedSec: 10,
+        lastTokPerSec: 210,
+        modelDisplayName: 'Gemini Neon (High)',
+      },
+      quota: {
+        planName: 'Pro',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            fiveHour: { remainingPct: 30, resetTime: '2026-12-21T18:00:00.000Z' },
+            weekly: { remainingPct: 25, resetTime: '2026-12-26T10:00:00.000Z' },
+          },
+        ],
+      },
+    });
+    // Second conversation on same account accumulates without double counting conv-1
+    upsertAccountFromSnapshot(ledger, {
+      updatedAt: t0 + 1000,
+      cascadeId: 'conv-2',
+      account: { email: 'low@example.com', name: 'Low' },
+      usage: {
+        calls: 3,
+        totalInputTokens: 5000,
+        totalCacheReadTokens: 45000,
+        totalOutputTokens: 1000,
+        totalThinkingTokens: 300,
+        totalSpeedOutput: 1000,
+        totalSpeedSec: 10,
+        lastTokPerSec: 120,
+        modelDisplayName: 'Gemini Neon (High)',
+      },
+      quota: {
+        planName: 'Pro',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            fiveHour: { remainingPct: 30, resetTime: '2026-12-21T18:00:00.000Z' },
+            weekly: { remainingPct: 25, resetTime: '2026-12-26T10:00:00.000Z' },
+          },
+        ],
+      },
+    });
+    const lowAcc = ledger.accounts.find((a) => a.email === 'low@example.com');
+    assert.equal(lowAcc.tokenStats.sessions, 2);
+    assert.equal(lowAcc.tokenStats.calls, 8);
+    assert.equal(lowAcc.tokenStats.totalTokens, 153000);
+    assert.equal(lowAcc.tokenStats.outputTokens, 3000);
+    assert.equal(lowAcc.tokenStats.avgCacheHitRate, 90);
+    assert.equal(lowAcc.tokenStats.avgTokPerSec, 150);
+    upsertAccountFromSnapshot(ledger, {
+      updatedAt: t0,
+      account: { email: 'recovered@example.com', name: 'Rec' },
+      quota: {
+        planName: 'Pro',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            fiveHour: { remainingPct: 10, resetTime: '2026-12-21T12:00:00.000Z' },
+            weekly: { remainingPct: 90, resetTime: '2026-12-26T10:00:00.000Z' },
+          },
+        ],
+      },
+    });
+
+    const ranked = rankAccounts(ledger.accounts, 'gemini', tResetPassed);
+    assert.equal(ranked[0].email, 'recovered@example.com');
+
+    const upcoming = collectUpcomingResets(ledger.accounts, tResetPassed, 86400000);
+    assert.equal(upcoming.length, 1);
+    assert.equal(upcoming[0].email, 'low@example.com');
+
+    const lowId = ledger.accounts.find((a) => a.email === 'low@example.com').id;
+    applyLedgerOps(ledger, [
+      { op: 'pin', id: lowId, value: true },
+      { op: 'note', id: lowId, value: '主力备用号' },
+    ]);
+    saveLedger(ledger, tmpPath);
+
+    const reloaded = loadLedger(tmpPath);
+    const rankedPinned = rankAccounts(reloaded.accounts, 'gemini', tResetPassed);
+    assert.equal(rankedPinned[0].email, 'low@example.com');
+    assert.equal(rankedPinned[0].note, '主力备用号');
+
+    applyLedgerOps(reloaded, [{ op: 'delete', id: lowId, value: true }]);
+    assert.equal(reloaded.accounts.length, 1);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+});

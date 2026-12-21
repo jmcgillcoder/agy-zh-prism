@@ -1,0 +1,17 @@
+name = "agy-quota-cloud"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# 任选其一即可（直接复用你现有的 D1 数据库，或改用 KV）：
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "quota-memory"
+# database_id = "<你的 D1 database_id>"
+
+# [[kv_namespaces]]
+# binding = "LEDGER_KV"
+# id = "<你的 KV namespace_id>"
+
+# 部署后通过 wrangler secret put 设置两个密钥：
+# wrangler secret put SYNC_TOKEN
+# wrangler secret put VIEW_PASSWORD

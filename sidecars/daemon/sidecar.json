@@ -1,0 +1,9 @@
+{
+  "command": "node",
+  "args": [
+    "../daemon/main.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "Antigravity 纯中文汉化守护",
+  "description": "自动监测 Antigravity 窗口并无损注入纯中文界面汉化，停用插件时自动还原原版界面。"
+}

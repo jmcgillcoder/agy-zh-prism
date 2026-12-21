@@ -1,0 +1,7 @@
+{
+  "name": "agy-zh-prism",
+  "displayName": "Antigravity 纯中文汉化",
+  "description": "轻量纯中文界面汉化与无损中/英开关（零依赖、不修改 app.asar，支持 Alt+Shift+Z 切换）",
+  "version": "0.6.0",
+  "logo": "assets/logo.svg"
+}
