@@ -1,7 +1,7 @@
 {
   "name": "agy-zh-prism",
-  "displayName": "Antigravity 纯中文汉化",
-  "description": "轻量纯中文界面汉化与无损中/英开关（零依赖、不修改 app.asar，支持 Alt+Shift+Z 切换）",
-  "version": "0.6.0",
+  "displayName": "Antigravity 光学主题与多号额度",
+  "description": "Antigravity 光学主题、代码审阅优化、实时吞吐监控与多号云端额度插件（内置可选中文汉化开关，零依赖不修改 app.asar）",
+  "version": "0.7.0",
   "logo": "assets/logo.svg"
 }

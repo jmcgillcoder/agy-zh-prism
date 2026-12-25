@@ -6,6 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { translateText } from '../src/zh-dict.mjs';
 import { buildClientScript } from '../src/client-runtime.mjs';
+import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from '../src/themes.mjs';
 import { computePatchedArgs, computeRestoredArgs } from '../src/shortcut-win.mjs';
 import {
   extractCascadeIdFromUrl,
@@ -132,6 +133,15 @@ function createMockDom() {
         byId.set(this.id, this);
       }
       if (k === 'title') this.title = String(v);
+    }
+
+    removeAttribute(k) {
+      this.attrs.delete(k);
+      if (k === 'id') {
+        byId.delete(this.id);
+        this.id = '';
+      }
+      if (k === 'title') this.title = '';
     }
 
     getAttribute(k) {
@@ -313,14 +323,32 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
   assert.equal(btnText.nodeValue, '新建会话');
   assert.equal(input.getAttribute('placeholder'), '随便问点什么...');
 
-  // Dispose -> restores text & removes dock, popover, and style
+  // Dispose -> restores text & removes dock, popover, theme style, and attributes
+  sandbox.__AGY_ZH__.setTheme('obsidian');
+  assert.equal(doc.documentElement.getAttribute('data-agy-theme'), 'obsidian');
+  assert.equal(doc.documentElement.getAttribute('data-agy-eff-mode'), 'dark');
+  assert.ok(doc.getElementById('agy-zh-theme-v1'));
+
   sandbox.__AGY_ZH__.dispose();
   assert.equal(btnText.nodeValue, 'New Conversation');
   assert.equal(input.getAttribute('placeholder'), 'Ask anything...');
   assert.equal(doc.getElementById('agy-zh-dock-v1'), null);
   assert.equal(doc.getElementById('agy-zh-popover-v1'), null);
   assert.equal(doc.getElementById('agy-zh-style-v1'), null);
+  assert.equal(doc.getElementById('agy-zh-theme-v1'), null);
+  assert.equal(doc.documentElement.getAttribute('data-agy-theme'), null);
   assert.equal(sandbox.__AGY_ZH__, undefined);
+});
+
+test('optical theme presets generate clean CSS for all 4 palettes and accents', () => {
+  const css = buildOpticalThemeCss();
+  assert.equal(Object.keys(THEME_PRESETS).length, 5);
+  assert.equal(Object.keys(ACCENT_PRESETS).length, 5);
+  for (const id of ['obsidian', 'warm', 'crystal', 'alabaster']) {
+    assert.ok(css.includes(`html[data-agy-theme="${id}"]`));
+  }
+  assert.ok(css.includes('data-agy-clean-diff="1"'));
+  assert.ok(css.includes('.agy-code-bar'));
 });
 
 test('telemetry summarizers calculate tok/s, context %, cache hit %, and quota groups accurately', () => {

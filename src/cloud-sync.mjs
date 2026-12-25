@@ -67,6 +67,7 @@ export async function syncLedgerWithCloud(ledger, { config = loadCloudConfig(), 
       localExtras.set(a.id, {
         sessionMap: a.sessionMap || null,
         tokenStats: a.tokenStats || null,
+        groupName: a.groupName || '',
       });
     }
     const { sessionMap: _omit, ...rest } = a || {};
@@ -96,6 +97,7 @@ export async function syncLedgerWithCloud(ledger, { config = loadCloudConfig(), 
     if (!ex) return a;
     return {
       ...a,
+      ...('groupName' in a ? {} : ex.groupName ? { groupName: ex.groupName } : {}),
       ...(a.tokenStats ? {} : ex.tokenStats ? { tokenStats: ex.tokenStats } : {}),
       ...(ex.sessionMap ? { sessionMap: ex.sessionMap } : {}),
     };

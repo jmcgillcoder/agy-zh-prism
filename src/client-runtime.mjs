@@ -1,18 +1,35 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
+import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.6.0';
+export const RUNTIME_VERSION = '0.7.0';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
   const showToggle = options.showToggle !== false;
   const initialMetrics = options.initialMetrics || null;
   const initialLedger = options.initialLedger || { activeAccountId: null, accounts: [] };
+
+  const themeMeta = Object.values(THEME_PRESETS).map((t) => ({
+    id: t.id,
+    label: t.label,
+    mode: t.mode,
+    swatch: t.swatch,
+  }));
+  const accentMeta = Object.values(ACCENT_PRESETS).map((a) => ({
+    id: a.id,
+    label: a.label,
+    color: a.color || '#64748b',
+  }));
+
   const configLiteral = JSON.stringify({
     version: RUNTIME_VERSION,
     defaultEnabled,
     showToggle,
     initialMetrics,
     initialLedger,
+    themeMeta,
+    accentMeta,
+    themeCss: buildOpticalThemeCss(),
     exactMap: EXACT_MAP,
     patternRules: PATTERN_RULES,
   });
@@ -22,7 +39,9 @@ export function buildClientScript(options = {}) {
   const CFG = ${configLiteral};
   const GLOBAL_KEY = '__AGY_ZH__';
   const STORAGE_KEY = 'agy_zh_enabled_v1';
+  const PREFS_KEY = 'agy_zh_prefs_v1';
   const STYLE_ID = 'agy-zh-style-v1';
+  const THEME_STYLE_ID = 'agy-zh-theme-v1';
   const DOCK_ID = 'agy-zh-dock-v1';
   const PILL_ID = 'agy-zh-pill-v1';
   const METRICS_BTN_ID = 'agy-zh-metrics-btn-v1';
@@ -41,19 +60,9 @@ export function buildClientScript(options = {}) {
   if (!doc) return { ok: false, reason: 'no-document' };
 
   const SKIP_TAGS = new Set([
-    'SCRIPT',
-    'STYLE',
-    'NOSCRIPT',
-    'CODE',
-    'PRE',
-    'TEXTAREA',
-    'INPUT',
-    'KBD',
-    'SAMP',
-    'SVG',
-    'MATH',
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE',
+    'TEXTAREA', 'INPUT', 'KBD', 'SAMP', 'SVG', 'MATH',
   ]);
-
   const ATTRS = ['placeholder', 'title', 'aria-label'];
   const SKIP_TEXT_RE =
     /^(?:https?:\\/\\/|file:\\/\\/|[a-zA-Z]:\\\\|\\/[\\w.-]+\\/|[\\w.-]+\\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|py|go|rs|css|html|yml|yaml|exe|dll|lnk)$)/;
@@ -103,10 +112,26 @@ export function buildClientScript(options = {}) {
   const pendingNodes = new Set();
 
   let enabled = CFG.defaultEnabled;
+  let prefs = {
+    theme: 'native',
+    accent: 'auto',
+    compactDock: false,
+    cleanDiff: true,
+    codeCollapse: true,
+    strictFocus: true,
+    hideLangPillWhenOff: false,
+  };
   try {
     const saved = win.localStorage?.getItem?.(STORAGE_KEY);
     if (saved === '0') enabled = false;
     if (saved === '1') enabled = true;
+    const rawPrefs = win.localStorage?.getItem?.(PREFS_KEY);
+    if (rawPrefs) {
+      const parsed = JSON.parse(rawPrefs);
+      if (parsed && typeof parsed === 'object') {
+        prefs = { ...prefs, ...parsed };
+      }
+    }
   } catch {
     // Ignore storage access restrictions
   }
@@ -114,12 +139,18 @@ export function buildClientScript(options = {}) {
   let isApplying = false;
   let rafId = 0;
   let observer = null;
+  let hostThemeObserver = null;
+  let codeTimer = null;
   let dockEl = null;
   let pillEl = null;
+  let sepEl = null;
   let statusDotEl = null;
   let labelEl = null;
   let metricsBtnEl = null;
+  let ctxTrackFillEl = null;
   let popoverEl = null;
+  let toastEl = null;
+  let toastTimer = null;
   let popoverOpen = false;
   let disposed = false;
 
@@ -130,9 +161,7 @@ export function buildClientScript(options = {}) {
   let hideEmails = false;
   try {
     hideEmails = win.localStorage?.getItem?.('agy_zh_hide_email_v1') === '1';
-  } catch {
-    // Ignore storage read error
-  }
+  } catch {}
   const pendingLedgerOps = [];
   let cachedCsrfToken = null;
   let origFetch = null;
@@ -140,6 +169,166 @@ export function buildClientScript(options = {}) {
   let lastQuotaFetchAt = 0;
   let lastUserStatusCache = null;
   let lastQuotaSummaryCache = null;
+  let lastComposerTypeAt = 0;
+
+  function savePrefs() {
+    try {
+      win.localStorage?.setItem?.(PREFS_KEY, JSON.stringify(prefs));
+    } catch {}
+  }
+
+  function detectHostDark() {
+    const html = doc.documentElement;
+    if (!html) return true;
+    const inlineScheme = String(html.style?.colorScheme || '').toLowerCase();
+    if (inlineScheme.includes('dark')) return true;
+    if (inlineScheme.includes('light')) return false;
+    if (typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(html);
+        const scheme = String(cs.colorScheme || '').toLowerCase();
+        if (scheme.includes('dark') && !scheme.includes('light')) return true;
+        if (scheme.includes('light') && !scheme.includes('dark')) return false;
+        const bg = doc.body ? win.getComputedStyle(doc.body).backgroundColor : '';
+        const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+        if (m) {
+          const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
+          return lum < 128;
+        }
+      } catch {}
+    }
+    return Boolean(win.matchMedia?.('(prefers-color-scheme: dark)')?.matches);
+  }
+
+  function resolveEffectiveMode() {
+    const meta = CFG.themeMeta.find((t) => t.id === prefs.theme);
+    if (meta && (meta.mode === 'dark' || meta.mode === 'light')) return meta.mode;
+    return detectHostDark() ? 'dark' : 'light';
+  }
+
+  function applyThemePrefs() {
+    const html = doc.documentElement;
+    if (!html) return;
+    const effMode = resolveEffectiveMode();
+    html.setAttribute('data-agy-eff-mode', effMode);
+    if (prefs.theme && prefs.theme !== 'native') {
+      html.setAttribute('data-agy-theme', prefs.theme);
+    } else {
+      html.removeAttribute('data-agy-theme');
+    }
+    if (prefs.accent && prefs.accent !== 'auto') {
+      html.setAttribute('data-agy-accent', prefs.accent);
+    } else {
+      html.removeAttribute('data-agy-accent');
+    }
+    if (prefs.cleanDiff) {
+      html.setAttribute('data-agy-clean-diff', '1');
+    } else {
+      html.removeAttribute('data-agy-clean-diff');
+    }
+    if (dockEl) dockEl.setAttribute('data-mode', effMode);
+    if (popoverEl) popoverEl.setAttribute('data-mode', effMode);
+    if (pillEl && sepEl) {
+      const hidePill = !enabled && prefs.hideLangPillWhenOff;
+      pillEl.style.display = hidePill ? 'none' : '';
+      sepEl.style.display = hidePill ? 'none' : '';
+    }
+    syncMetricsBar();
+    enhanceCodeBlocks();
+  }
+
+  function showToast(msg) {
+    if (!doc.body) return;
+    if (!toastEl) {
+      toastEl = mk('div', 'agy-toast');
+      toastEl.id = 'agy-zh-toast-v1';
+      doc.body.appendChild(toastEl);
+    }
+    toastEl.setAttribute('data-mode', resolveEffectiveMode());
+    toastEl.textContent = msg;
+    toastEl.className = 'agy-toast is-show';
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      if (toastEl) toastEl.className = 'agy-toast';
+    }, 1800);
+  }
+
+  function copyEmailToClipboard(email) {
+    if (!email) return;
+    const nav = win.navigator;
+    if (nav?.clipboard?.writeText) {
+      nav.clipboard.writeText(email).then(
+        () => showToast('已复制 ' + email),
+        () => showToast('复制失败，请手动复制'),
+      );
+      return;
+    }
+    showToast(email);
+  }
+
+  function enhanceCodeBlocks() {
+    if (!doc.querySelectorAll) return;
+    if (!prefs.codeCollapse) {
+      const bars = doc.querySelectorAll('.agy-code-bar[data-agy-zh-ui="1"]');
+      for (let i = 0; i < bars.length; i += 1) bars[i].remove();
+      const pres = doc.querySelectorAll('pre[data-agy-code-init="1"]');
+      for (let i = 0; i < pres.length; i += 1) {
+        pres[i].removeAttribute('data-agy-code-init');
+        pres[i].removeAttribute('data-agy-collapsed');
+      }
+      return;
+    }
+    const pres = doc.querySelectorAll('[data-testid="agent-response"] pre');
+    for (let i = 0; i < pres.length; i += 1) {
+      const pre = pres[i];
+      if (!pre || pre.getAttribute('data-agy-code-init') === '1') continue;
+      const text = String(pre.textContent || '');
+      const lineCount = text.split('\\n').length;
+      if (lineCount < 24) continue;
+      pre.setAttribute('data-agy-code-init', '1');
+      const bar = mk('div', 'agy-code-bar');
+      const info = mk('span', '', '长代码块 · ' + lineCount + ' 行');
+      const btn = mk('button', 'agy-code-btn', '收起代码');
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        const collapsed = pre.getAttribute('data-agy-collapsed') === '1';
+        if (collapsed) {
+          pre.removeAttribute('data-agy-collapsed');
+          btn.textContent = '收起代码';
+        } else {
+          pre.setAttribute('data-agy-collapsed', '1');
+          btn.textContent = '展开全部 (' + lineCount + ' 行)';
+        }
+      });
+      bar.appendChild(info);
+      bar.appendChild(btn);
+      if (pre.parentNode) pre.parentNode.insertBefore(bar, pre);
+    }
+  }
+
+  function onComposerKeyInput(ev) {
+    if (!prefs.strictFocus) return;
+    const t = ev?.target;
+    if (t && t.getAttribute?.('contenteditable') === 'true') {
+      lastComposerTypeAt = Date.now();
+    }
+  }
+
+  function onComposerFocusOut(ev) {
+    if (!prefs.strictFocus || disposed) return;
+    if (Date.now() - lastComposerTypeAt > 1200) return;
+    const t = ev?.target;
+    if (!t || t.getAttribute?.('contenteditable') !== 'true') return;
+    if (ev?.relatedTarget) return;
+    setTimeout(() => {
+      if (disposed || !prefs.strictFocus) return;
+      if (doc.activeElement === doc.body && t.isConnected !== false) {
+        try {
+          t.focus?.({ preventScroll: true });
+        } catch {}
+      }
+    }, 0);
+  }
 
   function fmtTokens(n) {
     const v = Number(n) || 0;
@@ -224,13 +413,7 @@ export function buildClientScript(options = {}) {
         modelDisplayName: cm.modelDisplayName || null,
         responseModel: cm.responseModel || null,
         modelEnum: cm.model || u.model || null,
-        inp,
-        cr,
-        out,
-        th,
-        rp,
-        sSec,
-        tSec,
+        inp, cr, out, th, rp, sSec, tSec,
         ctxUsed: toPosInt(ctxMeta?.estimatedTokensUsed),
         ctxMax: toPosInt(ctxMeta?.maxContextTokens),
       };
@@ -370,18 +553,10 @@ export function buildClientScript(options = {}) {
           ? summarizeQuotaLocal(lastQuotaSummaryCache, lastUserStatusCache, activeHint)
           : currentMetrics?.quota || null;
       if (usage || quota) {
-        updateMetrics({
-          ok: true,
-          updatedAt: now,
-          cascadeId: cid,
-          usage,
-          quota,
-        });
+        updateMetrics({ ok: true, updatedAt: now, cascadeId: cid, usage, quota });
         return true;
       }
-    } catch {
-      // Ignore transient RPC poll errors
-    }
+    } catch {}
     return false;
   }
 
@@ -416,14 +591,10 @@ export function buildClientScript(options = {}) {
           if (typeof token === 'string' && token.length >= 16) {
             const firstCapture = !cachedCsrfToken;
             cachedCsrfToken = token;
-            if (firstCapture) {
-              setTimeout(() => { pollSameOriginMetrics(true); }, 250);
-            }
+            if (firstCapture) setTimeout(() => { pollSameOriginMetrics(true); }, 250);
           }
         }
-      } catch {
-        // Never interfere with host fetch
-      }
+      } catch {}
       return origFetch.apply(this, arguments);
     };
   }
@@ -431,9 +602,7 @@ export function buildClientScript(options = {}) {
   function applyPatterns(norm) {
     for (let i = 0; i < compiledPatterns.length; i += 1) {
       const rule = compiledPatterns[i];
-      if (rule.regex.test(norm)) {
-        return norm.replace(rule.regex, rule.replace);
-      }
+      if (rule.regex.test(norm)) return norm.replace(rule.regex, rule.replace);
     }
     return null;
   }
@@ -442,18 +611,11 @@ export function buildClientScript(options = {}) {
     if (!norm || norm.length > 512) return null;
     const hit = cacheGet(norm);
     if (hit !== undefined) return hit;
-
     if (norm in exactMap) return cacheSet(norm, exactMap[norm]);
-    if (norm in translatedSet || !/[A-Za-z]/.test(norm) || SKIP_TEXT_RE.test(norm)) {
-      return cacheSet(norm, null);
-    }
-    if (CJK_RE.test(norm) && !/[A-Za-z]{2,}/.test(norm)) {
-      return cacheSet(norm, null);
-    }
-
+    if (norm in translatedSet || !/[A-Za-z]/.test(norm) || SKIP_TEXT_RE.test(norm)) return cacheSet(norm, null);
+    if (CJK_RE.test(norm) && !/[A-Za-z]{2,}/.test(norm)) return cacheSet(norm, null);
     const pat = applyPatterns(norm);
     if (pat !== null && pat !== norm) return cacheSet(norm, pat);
-
     const puncMatch = norm.match(TRAILING_PUNC_RE);
     if (puncMatch) {
       const base = puncMatch[1].trim();
@@ -462,17 +624,13 @@ export function buildClientScript(options = {}) {
         return cacheSet(norm, exactMap[base] + punc);
       }
     }
-
     if (norm.indexOf('+') !== -1) {
       const hm = norm.match(HOTKEY_SUFFIX_RE);
       if (hm && hm.index > 0) {
         const base = norm.slice(0, hm.index).trim();
-        if (base && base in exactMap) {
-          return cacheSet(norm, exactMap[base] + ' ' + hm[1].trim());
-        }
+        if (base && base in exactMap) return cacheSet(norm, exactMap[base] + ' ' + hm[1].trim());
       }
     }
-
     if (norm.indexOf('. ') !== -1 || norm.indexOf('! ') !== -1 || norm.indexOf('? ') !== -1) {
       const parts = norm.split(/([.!?]\\s+)/);
       if (parts.length >= 3) {
@@ -497,7 +655,6 @@ export function buildClientScript(options = {}) {
         if (anyTranslated) return cacheSet(norm, out.join('').trim());
       }
     }
-
     return cacheSet(norm, null);
   }
 
@@ -519,9 +676,7 @@ export function buildClientScript(options = {}) {
       if (cur.nodeType === 1) {
         if (cur.getAttribute?.('data-agy-zh-ui') === '1') return true;
         const cls = typeof cur.className === 'string' ? cur.className : '';
-        if (cls && (cls.includes('monaco-editor') || cls.includes('xterm'))) {
-          return true;
-        }
+        if (cls && (cls.includes('monaco-editor') || cls.includes('xterm'))) return true;
       }
       cur = cur.parentNode;
       depth += 1;
@@ -538,12 +693,8 @@ export function buildClientScript(options = {}) {
         const cls = typeof cur.className === 'string' ? cur.className : '';
         if (cls && cls.includes('select-text')) sawSelectText = true;
         const tid = cur.getAttribute?.('data-testid');
-        if (tid === 'worked-for-collapsible' || tid === 'model-selector-trigger') {
-          return false;
-        }
-        if (sawSelectText && (tid === 'agent-response' || tid === 'user-message')) {
-          return true;
-        }
+        if (tid === 'worked-for-collapsible' || tid === 'model-selector-trigger') return false;
+        if (sawSelectText && (tid === 'agent-response' || tid === 'user-message')) return true;
       }
       cur = cur.parentNode;
       depth += 1;
@@ -558,13 +709,9 @@ export function buildClientScript(options = {}) {
       if (cur.nodeType === 1) {
         if (SKIP_TAGS.has(cur.tagName)) return true;
         if (cur.getAttribute?.('data-agy-zh-ui') === '1') return true;
-        if (cur.isContentEditable || cur.getAttribute?.('contenteditable') === 'true') {
-          return true;
-        }
+        if (cur.isContentEditable || cur.getAttribute?.('contenteditable') === 'true') return true;
         const cls = typeof cur.className === 'string' ? cur.className : '';
-        if (cls && (cls.includes('monaco-editor') || cls.includes('xterm'))) {
-          return true;
-        }
+        if (cls && (cls.includes('monaco-editor') || cls.includes('xterm'))) return true;
       }
       cur = cur.parentNode;
       depth += 1;
@@ -576,14 +723,10 @@ export function buildClientScript(options = {}) {
     if (!node || node.nodeType !== 3) return;
     const parent = node.parentNode;
     if (!parent || isSkippedTextHost(parent)) return;
-
     const current = node.nodeValue;
     const translated = translateString(current);
     if (!translated) return;
-
-    if (!originalTextMap.has(node)) {
-      originalTextMap.set(node, current);
-    }
+    if (!originalTextMap.has(node)) originalTextMap.set(node, current);
     trackedTextNodes.add(node);
     node.nodeValue = translated;
   }
@@ -602,9 +745,7 @@ export function buildClientScript(options = {}) {
         saved = Object.create(null);
         originalAttrMap.set(el, saved);
       }
-      if (!(attr in saved)) {
-        saved[attr] = val;
-      }
+      if (!(attr in saved)) saved[attr] = val;
       trackedElements.add(el);
       el.setAttribute(attr, translated);
     }
@@ -616,20 +757,15 @@ export function buildClientScript(options = {}) {
       processTextNode(root);
       return;
     }
-    if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) {
-      return;
-    }
+    if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return;
     if (root.nodeType === 1) {
       processElementAttrs(root);
       if (isSkippedTextHost(root)) return;
     }
-
     const stack = [root];
     while (stack.length > 0) {
       const cur = stack.pop();
-      if (cur.shadowRoot) {
-        stack.push(cur.shadowRoot);
-      }
+      if (cur.shadowRoot) stack.push(cur.shadowRoot);
       const children = cur.childNodes;
       if (!children) continue;
       for (let i = children.length - 1; i >= 0; i -= 1) {
@@ -650,18 +786,13 @@ export function buildClientScript(options = {}) {
     isApplying = true;
     try {
       for (const node of trackedTextNodes) {
-        if (originalTextMap.has(node)) {
-          node.nodeValue = originalTextMap.get(node);
-        }
+        if (originalTextMap.has(node)) node.nodeValue = originalTextMap.get(node);
       }
       trackedTextNodes.clear();
-
       for (const el of trackedElements) {
         const saved = originalAttrMap.get(el);
         if (!saved) continue;
-        for (const attr of Object.keys(saved)) {
-          el.setAttribute?.(attr, saved[attr]);
-        }
+        for (const attr of Object.keys(saved)) el.setAttribute?.(attr, saved[attr]);
       }
       trackedElements.clear();
     } finally {
@@ -691,9 +822,7 @@ export function buildClientScript(options = {}) {
       let processed = 0;
       for (const node of pendingNodes) {
         pendingNodes.delete(node);
-        if (node.isConnected !== false) {
-          walkAndTranslate(node);
-        }
+        if (node.isConnected !== false) walkAndTranslate(node);
         processed += 1;
         if (processed >= 250) break;
       }
@@ -701,9 +830,7 @@ export function buildClientScript(options = {}) {
       isApplying = false;
     }
     syncPill();
-    if (pendingNodes.size > 0) {
-      scheduleFlush();
-    }
+    if (pendingNodes.size > 0) scheduleFlush();
   }
 
   function scheduleFlush() {
@@ -718,19 +845,13 @@ export function buildClientScript(options = {}) {
   function getActiveCounts() {
     let textCount = 0;
     for (const node of trackedTextNodes) {
-      if (node.isConnected === false) {
-        trackedTextNodes.delete(node);
-      } else {
-        textCount += 1;
-      }
+      if (node.isConnected === false) trackedTextNodes.delete(node);
+      else textCount += 1;
     }
     let attrCount = 0;
     for (const el of trackedElements) {
-      if (el.isConnected === false) {
-        trackedElements.delete(el);
-      } else {
-        attrCount += 1;
-      }
+      if (el.isConnected === false) trackedElements.delete(el);
+      else attrCount += 1;
     }
     return { textCount, attrCount, total: textCount + attrCount };
   }
@@ -757,6 +878,11 @@ export function buildClientScript(options = {}) {
     clearChildren(metricsBtnEl);
     const u = currentMetrics?.usage;
     const q = currentMetrics?.quota;
+    if (ctxTrackFillEl) {
+      const pct = Math.max(0, Math.min(100, Number(u?.contextPct) || 0));
+      ctxTrackFillEl.style.width = pct + '%';
+      ctxTrackFillEl.style.background = pct >= 85 ? '#ef4444' : pct >= 60 ? '#f59e0b' : 'var(--agy-acc, #38bdf8)';
+    }
     if (!u && !q) {
       metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '用量待同步'));
       return;
@@ -764,38 +890,33 @@ export function buildClientScript(options = {}) {
 
     const segs = [];
     if (u?.lastTokPerSec !== null && u?.lastTokPerSec !== undefined) {
-      segs.push({ cls: 'agy-m-spd', text: u.lastTokPerSec + ' tok/s' });
+      segs.push({ cls: 'agy-m-spd', text: u.lastTokPerSec + ' t/s' });
     } else if (u?.avgTokPerSec !== null && u?.avgTokPerSec !== undefined) {
-      segs.push({ cls: 'agy-m-spd', text: '均 ' + u.avgTokPerSec + ' tok/s' });
+      segs.push({ cls: 'agy-m-spd', text: '均 ' + u.avgTokPerSec + ' t/s' });
     }
     if (u?.contextPct !== null && u?.contextPct !== undefined) {
       const cCls = u.contextPct >= 85 ? 'agy-m-red' : u.contextPct >= 60 ? 'agy-m-amber' : 'agy-m-ctx';
       segs.push({ cls: cCls, text: '上下文 ' + u.contextPct + '%' });
     }
-    if (u?.lastCacheHitRate !== null && u?.lastCacheHitRate !== undefined) {
-      segs.push({ cls: 'agy-m-cache', text: '缓存 ' + u.lastCacheHitRate + '%', opt: true });
-    }
-    if (q?.activeQuota) {
-      const fh = q.activeQuota.fiveHour;
-      const wk = q.activeQuota.weekly;
-      if (fh && wk) {
-        segs.push({
-          cls: 'agy-m-quota',
-          text: '5H ' + Math.round(fh.remainingPct) + '% / 周 ' + Math.round(wk.remainingPct) + '%',
-          opt: true,
-        });
-      } else if (fh) {
-        segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '%', opt: true });
-      } else if (wk) {
-        segs.push({ cls: 'agy-m-quota', text: '周 ' + Math.round(wk.remainingPct) + '%', opt: true });
+    if (!prefs.compactDock) {
+      if (u?.lastCacheHitRate !== null && u?.lastCacheHitRate !== undefined) {
+        segs.push({ cls: 'agy-m-cache', text: '缓存 ' + u.lastCacheHitRate + '%', opt: true });
+      }
+      if (q?.activeQuota) {
+        const fh = q.activeQuota.fiveHour;
+        const wk = q.activeQuota.weekly;
+        if (fh && wk) {
+          segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '% / 周 ' + Math.round(wk.remainingPct) + '%', opt: true });
+        } else if (fh) {
+          segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '%', opt: true });
+        }
       }
     }
 
     if (segs.length === 0) {
-      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '查看用量'));
+      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '查看监控'));
       return;
     }
-
     for (let i = 0; i < segs.length; i += 1) {
       const optCls = segs[i].opt ? ' agy-m-opt' : '';
       metricsBtnEl.appendChild(mk('span', 'agy-m-item ' + segs[i].cls + optCls, segs[i].text));
@@ -873,6 +994,7 @@ export function buildClientScript(options = {}) {
     if (idx >= 0) {
       if (op === 'pin') list[idx] = { ...list[idx], pinned: Boolean(value) };
       else if (op === 'note') list[idx] = { ...list[idx], note: String(value || '').slice(0, 60) };
+      else if (op === 'group') list[idx] = { ...list[idx], groupName: String(value || '').slice(0, 30) };
       else if (op === 'delete') list.splice(idx, 1);
       currentLedger = { ...currentLedger, accounts: list };
       if (popoverOpen) renderPopover();
@@ -886,17 +1008,10 @@ export function buildClientScript(options = {}) {
 
     const bar = mk('div', 'agy-acc-bar');
     const pills = mk('div', 'agy-acc-pills');
-    for (const [key, lbl] of [
-      ['all', '推荐'],
-      ['gemini', 'Gemini'],
-      ['claude_gpt', 'Claude/GPT'],
-    ]) {
+    for (const [key, lbl] of [['all', '推荐'], ['gemini', 'Gemini'], ['claude_gpt', 'Claude/GPT']]) {
       const b = mk('button', 'agy-acc-pill' + (ledgerFocus === key ? ' is-on' : ''), lbl);
       b.type = 'button';
-      b.addEventListener('click', () => {
-        ledgerFocus = key;
-        renderPopover();
-      });
+      b.addEventListener('click', () => { ledgerFocus = key; renderPopover(); });
       pills.appendChild(b);
     }
     const maskBtn = mk('button', 'agy-acc-pill' + (hideEmails ? ' is-on' : ''), hideEmails ? '已隐邮' : '隐邮');
@@ -924,9 +1039,10 @@ export function buildClientScript(options = {}) {
       const parts = [];
       if (bGem >= 0) parts.push('Gemini ' + Math.round(bGem) + '%');
       if (bCl >= 0) parts.push('Claude ' + Math.round(bCl) + '%');
-      container.appendChild(
-        mk('div', 'agy-acc-best', '最优可用：' + bestName + (parts.length ? '（' + parts.join(' · ') + '）' : '')),
-      );
+      const bestBox = mk('div', 'agy-acc-best', '最优可用：' + bestName + (parts.length ? '（' + parts.join(' · ') + '）' : ''));
+      bestBox.title = '点击复制邮箱';
+      bestBox.addEventListener('click', () => copyEmailToClipboard(best.email));
+      container.appendChild(bestBox);
     }
 
     const listEl = mk('div', 'agy-acc-list');
@@ -939,14 +1055,21 @@ export function buildClientScript(options = {}) {
       const left = mk('div', 'agy-acc-id');
       if (isCur) left.appendChild(mk('span', 'agy-p-tag', '当前'));
       if (acc.pinned) left.appendChild(mk('span', 'agy-acc-pin-tag', '顶'));
-      left.appendChild(mk('span', 'agy-acc-mail', hideEmails ? maskEmailLocal(acc.email) : acc.email));
+      if (acc.groupName) left.appendChild(mk('span', 'agy-acc-grp-tag', acc.groupName));
+      const mailEl = mk('span', 'agy-acc-mail', hideEmails ? maskEmailLocal(acc.email) : acc.email);
+      mailEl.title = '点击复制完整邮箱';
+      mailEl.addEventListener('click', () => copyEmailToClipboard(acc.email));
+      left.appendChild(mailEl);
       if (acc.planName) left.appendChild(mk('span', 'agy-p-badge', acc.planName));
 
       const ops = mk('div', 'agy-acc-ops');
-      const pinBtn = mk('button', 'agy-mini-btn', acc.pinned ? '取顶' : '置顶');
+      const copyBtn = mk('button', 'agy-mini-btn', '复制');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', () => copyEmailToClipboard(acc.email));
+      const pinBtn = mk('button', 'agy-mini-btn', acc.pinned ? '取顶' : '顶');
       pinBtn.type = 'button';
       pinBtn.addEventListener('click', () => queueLedgerOp('pin', acc.id, !acc.pinned));
-      const noteBtn = mk('button', 'agy-mini-btn', '备注');
+      const noteBtn = mk('button', 'agy-mini-btn', '注');
       noteBtn.type = 'button';
       noteBtn.addEventListener('click', () => {
         if (typeof win.prompt === 'function') {
@@ -957,6 +1080,7 @@ export function buildClientScript(options = {}) {
       const delBtn = mk('button', 'agy-mini-btn agy-mini-del', '删');
       delBtn.type = 'button';
       delBtn.addEventListener('click', () => queueLedgerOp('delete', acc.id, true));
+      ops.appendChild(copyBtn);
       ops.appendChild(pinBtn);
       ops.appendChild(noteBtn);
       ops.appendChild(delBtn);
@@ -1005,10 +1129,7 @@ export function buildClientScript(options = {}) {
 
       if (acc.tokenStats && acc.tokenStats.totalTokens > 0) {
         const ts = acc.tokenStats;
-        const tParts = [
-          'Token ' + fmtTokens(ts.totalTokens),
-          '输出 ' + fmtTokens(ts.outputTokens || 0),
-        ];
+        const tParts = ['Token ' + fmtTokens(ts.totalTokens), '输出 ' + fmtTokens(ts.outputTokens || 0)];
         if (ts.avgCacheHitRate != null) tParts.push('缓存 ' + ts.avgCacheHitRate + '%');
         if (ts.avgTokPerSec != null) tParts.push(ts.avgTokPerSec + ' t/s');
         card.appendChild(mk('div', 'agy-acc-tok', tParts.join(' · ')));
@@ -1019,38 +1140,96 @@ export function buildClientScript(options = {}) {
       listEl.appendChild(card);
     }
     container.appendChild(listEl);
+  }
 
-    const upcoming = [];
-    for (let i = 0; i < rawList.length; i += 1) {
-      const acc = rawList[i];
-      for (const g of acc.groups || []) {
-        for (const [wk, wlbl] of [['fiveHour', '5H'], ['weekly', '周限']]) {
-          const b = g?.[wk];
-          const d = deriveBucketLocal(b, acc.observedAt, nowMs);
-          if (d.state === 'active' && d.recordedPct < 99.9 && d.resetAtMs > nowMs && d.resetAtMs <= nowMs + 86400000) {
-            upcoming.push({
-              mail: hideEmails ? maskEmailLocal(acc.email) : acc.email,
-              tag: g.label + ' ' + wlbl,
-              eta: fmtResetEta(b.resetTime),
-              ms: d.resetAtMs,
-            });
-          }
-        }
-      }
+  function renderAppearanceTab(container) {
+    const tSec = mk('div', 'agy-set-sec');
+    tSec.appendChild(mk('div', 'agy-p-k', '界面主题（无损覆盖，随时切回原生）'));
+    const tGrid = mk('div', 'agy-theme-grid');
+    for (let i = 0; i < CFG.themeMeta.length; i += 1) {
+      const tm = CFG.themeMeta[i];
+      const btn = mk('button', 'agy-theme-chip' + (prefs.theme === tm.id ? ' is-on' : ''));
+      btn.type = 'button';
+      const sw = mk('span', 'agy-swatch');
+      sw.style.background = 'linear-gradient(135deg, ' + tm.swatch[0] + ' 50%, ' + tm.swatch[1] + ' 50%)';
+      btn.appendChild(sw);
+      btn.appendChild(mk('span', '', tm.label));
+      btn.addEventListener('click', () => {
+        prefs.theme = tm.id;
+        savePrefs();
+        applyThemePrefs();
+        renderPopover();
+      });
+      tGrid.appendChild(btn);
     }
-    upcoming.sort((a, b) => a.ms - b.ms);
-    if (upcoming.length > 0) {
-      const uBox = mk('div', 'agy-p-sec');
-      uBox.appendChild(mk('div', 'agy-p-k', '24 小时内预计恢复（' + upcoming.length + ' 项）'));
-      for (let i = 0; i < Math.min(4, upcoming.length); i += 1) {
-        const it = upcoming[i];
-        const r = mk('div', 'agy-p-row agy-acc-up');
-        r.appendChild(mk('span', 'agy-acc-up-l', it.mail + ' · ' + it.tag));
-        r.appendChild(mk('span', 'agy-p-val-sm', it.eta));
-        uBox.appendChild(r);
-      }
-      container.appendChild(uBox);
+    tSec.appendChild(tGrid);
+    container.appendChild(tSec);
+
+    const aSec = mk('div', 'agy-set-sec');
+    aSec.appendChild(mk('div', 'agy-p-k', '强调色'));
+    const aRow = mk('div', 'agy-acc-pills');
+    for (let i = 0; i < CFG.accentMeta.length; i += 1) {
+      const ac = CFG.accentMeta[i];
+      const btn = mk('button', 'agy-acc-pill' + (prefs.accent === ac.id ? ' is-on' : ''));
+      btn.type = 'button';
+      const dot = mk('span', 'agy-adot');
+      dot.style.background = ac.color;
+      btn.appendChild(dot);
+      btn.appendChild(mk('span', '', ac.label));
+      btn.addEventListener('click', () => {
+        prefs.accent = ac.id;
+        savePrefs();
+        applyThemePrefs();
+        renderPopover();
+      });
+      aRow.appendChild(btn);
     }
+    aSec.appendChild(aRow);
+    container.appendChild(aSec);
+
+    const fSec = mk('div', 'agy-set-sec');
+    fSec.appendChild(mk('div', 'agy-p-k', '体验与汉化开关'));
+    const addSwitch = (title, desc, checked, onChange) => {
+      const row = mk('label', 'agy-sw-row');
+      const left = mk('div', 'agy-sw-l');
+      left.appendChild(mk('div', 'agy-sw-t', title));
+      left.appendChild(mk('div', 'agy-sw-d', desc));
+      const chk = doc.createElement('input');
+      chk.type = 'checkbox';
+      chk.className = 'agy-sw-chk';
+      chk.setAttribute('data-agy-zh-ui', '1');
+      chk.checked = Boolean(checked);
+      chk.addEventListener('change', () => onChange(chk.checked));
+      row.appendChild(left);
+      row.appendChild(chk);
+      fSec.appendChild(row);
+    };
+
+    addSwitch('界面中文汉化', '官方支持中文后可一键关闭（0 开销）', enabled, (v) => {
+      setEnabled(v);
+      renderPopover();
+    });
+    addSwitch('精简顶栏胶囊', '顶栏仅保留速度与上下文，点击展开详情', prefs.compactDock, (v) => {
+      prefs.compactDock = v;
+      savePrefs();
+      applyThemePrefs();
+      positionDockInTopbar();
+    });
+    addSwitch('清爽行内 Diff', '翡翠/玫瑰柔和底色与 2.5px 左轨标识', prefs.cleanDiff, (v) => {
+      prefs.cleanDiff = v;
+      savePrefs();
+      applyThemePrefs();
+    });
+    addSwitch('长代码块吸顶与折叠', '>=24 行代码块自动加吸顶收起栏', prefs.codeCollapse, (v) => {
+      prefs.codeCollapse = v;
+      savePrefs();
+      applyThemePrefs();
+    });
+    addSwitch('防流式抢输入框焦点', '打字期间防止后台流式刷新偷走焦点', prefs.strictFocus, (v) => {
+      prefs.strictFocus = v;
+      savePrefs();
+    });
+    container.appendChild(fSec);
   }
 
   function renderPopover() {
@@ -1066,14 +1245,12 @@ export function buildClientScript(options = {}) {
     const tabs = mk('div', 'agy-p-tabs');
     for (const [key, lbl] of [
       ['current', '当前监控'],
-      ['accounts', '多号额度 (' + accCount + ')'],
+      ['accounts', '多号 (' + accCount + ')'],
+      ['appearance', '外观设置'],
     ]) {
       const tBtn = mk('button', 'agy-p-tab' + (activeTab === key ? ' is-on' : ''), lbl);
       tBtn.type = 'button';
-      tBtn.addEventListener('click', () => {
-        activeTab = key;
-        renderPopover();
-      });
+      tBtn.addEventListener('click', () => { activeTab = key; renderPopover(); });
       tabs.appendChild(tBtn);
     }
     popoverEl.appendChild(tabs);
@@ -1081,15 +1258,24 @@ export function buildClientScript(options = {}) {
     if (activeTab === 'accounts') {
       renderAccountsTab(popoverEl);
       const footAcc = mk('div', 'agy-p-foot');
-      footAcc.appendChild(mk('span', 'agy-p-s', '离线过重置自动标「预计恢复」，不覆写原记录'));
+      footAcc.appendChild(mk('span', 'agy-p-s', '点击邮箱即复制 · 过重置自动标预计恢复'));
       const closeBtnAcc = mk('button', 'agy-p-btn', '收起');
       closeBtnAcc.type = 'button';
-      closeBtnAcc.addEventListener('click', () => {
-        popoverOpen = false;
-        renderPopover();
-      });
+      closeBtnAcc.addEventListener('click', () => { popoverOpen = false; renderPopover(); });
       footAcc.appendChild(closeBtnAcc);
       popoverEl.appendChild(footAcc);
+      return;
+    }
+
+    if (activeTab === 'appearance') {
+      renderAppearanceTab(popoverEl);
+      const footSet = mk('div', 'agy-p-foot');
+      footSet.appendChild(mk('span', 'agy-p-s', 'agy-zh-prism v' + CFG.version + ' · 即时生效'));
+      const closeBtnSet = mk('button', 'agy-p-btn', '收起');
+      closeBtnSet.type = 'button';
+      closeBtnSet.addEventListener('click', () => { popoverOpen = false; renderPopover(); });
+      footSet.appendChild(closeBtnSet);
+      popoverEl.appendChild(footSet);
       return;
     }
 
@@ -1110,44 +1296,17 @@ export function buildClientScript(options = {}) {
       card.appendChild(mk('div', 'agy-p-s', subVal));
       grid.appendChild(card);
     };
-
-    addCard(
-      '实时输出速度',
-      u.lastTokPerSec != null ? u.lastTokPerSec + ' tok/s' : '--',
-      u.avgTokPerSec != null ? '会话均值 ' + u.avgTokPerSec + ' tok/s' : '尚无流式样本',
-      'agy-m-spd',
-    );
-    addCard(
-      '首字延迟 (TTFT)',
-      u.lastTtftSec != null ? u.lastTtftSec + 's' : '--',
-      u.lastStreamSec != null ? '生成耗时 ' + u.lastStreamSec + 's' : '等待请求',
-      '',
-    );
-    addCard(
-      '缓存命中率',
-      u.lastCacheHitRate != null ? u.lastCacheHitRate + '%' : '--',
-      u.avgCacheHitRate != null ? '会话累计 ' + u.avgCacheHitRate + '%' : '未命中缓存',
-      'agy-m-cache',
-    );
-    addCard(
-      '本轮输出 Token',
-      u.lastOutputTokens ? fmtTokens(u.lastOutputTokens) : '--',
-      '思考 ' + fmtTokens(u.lastThinkingTokens || 0) + ' · 正文 ' + fmtTokens(u.lastResponseTokens || 0),
-      '',
-    );
+    addCard('实时输出速度', u.lastTokPerSec != null ? u.lastTokPerSec + ' tok/s' : '--', u.avgTokPerSec != null ? '会话均值 ' + u.avgTokPerSec + ' tok/s' : '尚无流式样本', 'agy-m-spd');
+    addCard('首字延迟 (TTFT)', u.lastTtftSec != null ? u.lastTtftSec + 's' : '--', u.lastStreamSec != null ? '生成耗时 ' + u.lastStreamSec + 's' : '等待请求', '');
+    addCard('缓存命中率', u.lastCacheHitRate != null ? u.lastCacheHitRate + '%' : '--', u.avgCacheHitRate != null ? '会话累计 ' + u.avgCacheHitRate + '%' : '未命中缓存', 'agy-m-cache');
+    addCard('本轮输出 Token', u.lastOutputTokens ? fmtTokens(u.lastOutputTokens) : '--', '思考 ' + fmtTokens(u.lastThinkingTokens || 0) + ' · 正文 ' + fmtTokens(u.lastResponseTokens || 0), '');
     popoverEl.appendChild(grid);
 
     if (u.contextMax > 0) {
       const ctxBox = mk('div', 'agy-p-sec');
       const row = mk('div', 'agy-p-row');
       row.appendChild(mk('span', 'agy-p-k', '上下文窗口占用'));
-      row.appendChild(
-        mk(
-          'span',
-          'agy-p-val-sm',
-          fmtTokens(u.contextUsed || 0) + ' / ' + fmtTokens(u.contextMax) + ' (' + (u.contextPct ?? 0) + '%)',
-        ),
-      );
+      row.appendChild(mk('span', 'agy-p-val-sm', fmtTokens(u.contextUsed || 0) + ' / ' + fmtTokens(u.contextMax) + ' (' + (u.contextPct ?? 0) + '%)'));
       ctxBox.appendChild(row);
       const track = mk('div', 'agy-p-bar');
       const fill = mk('div', 'agy-p-fill');
@@ -1160,61 +1319,37 @@ export function buildClientScript(options = {}) {
     }
 
     const totBox = mk('div', 'agy-p-sec agy-p-totals');
+    totBox.appendChild(mk('div', 'agy-p-k', '本会话累计（' + (u.calls || 0) + ' 次请求）'));
     totBox.appendChild(
-      mk(
-        'div',
-        'agy-p-k',
-        '本会话累计（' + (u.calls || 0) + ' 次请求）',
-      ),
-    );
-    totBox.appendChild(
-      mk(
-        'div',
-        'agy-p-tot-line',
-        '非缓存输入 ' +
-          fmtTokens(u.totalInputTokens || 0) +
-          ' · 缓存读 ' +
-          fmtTokens(u.totalCacheReadTokens || 0) +
-          ' · 输出 ' +
-          fmtTokens(u.totalOutputTokens || 0) +
-          '（思考 ' +
-          fmtTokens(u.totalThinkingTokens || 0) +
-          '）',
-      ),
+      mk('div', 'agy-p-tot-line', '非缓存输入 ' + fmtTokens(u.totalInputTokens || 0) + ' · 缓存读 ' + fmtTokens(u.totalCacheReadTokens || 0) + ' · 输出 ' + fmtTokens(u.totalOutputTokens || 0) + '（思考 ' + fmtTokens(u.totalThinkingTokens || 0) + '）'),
     );
     popoverEl.appendChild(totBox);
 
     if (Array.isArray(q.groups) && q.groups.length > 0) {
       const qBox = mk('div', 'agy-p-sec');
       qBox.appendChild(mk('div', 'agy-p-k', '模型配额余量（5H / 周限）'));
-      const renderBucketLine = (container, winLabel, bucket) => {
+      const renderBucketLine = (containerEl, winLabel, bucket) => {
         if (!bucket) return;
         const bWrap = mk('div', 'agy-p-bwrap');
         const top = mk('div', 'agy-p-row');
         top.appendChild(mk('span', 'agy-p-blbl', winLabel));
         const eta = bucket.resetTime ? fmtResetEta(bucket.resetTime) : bucket.remainingPct >= 99.9 ? '满额' : '';
-        top.appendChild(
-          mk('span', 'agy-p-val-sm', bucket.remainingPct + '%' + (eta ? ' · ' + eta : '')),
-        );
+        top.appendChild(mk('span', 'agy-p-val-sm', bucket.remainingPct + '%' + (eta ? ' · ' + eta : '')));
         bWrap.appendChild(top);
         const bar = mk('div', 'agy-p-bar');
         const fill = mk('div', 'agy-p-fill');
         fill.style.width = Math.max(0, Math.min(100, bucket.remainingPct)) + '%';
-        fill.style.background =
-          bucket.remainingPct <= 15 ? '#ef4444' : bucket.remainingPct <= 40 ? '#f59e0b' : '#22c55e';
+        fill.style.background = bucket.remainingPct <= 15 ? '#ef4444' : bucket.remainingPct <= 40 ? '#f59e0b' : '#22c55e';
         bar.appendChild(fill);
         bWrap.appendChild(bar);
-        container.appendChild(bWrap);
+        containerEl.appendChild(bWrap);
       };
-
       for (let i = 0; i < q.groups.length; i += 1) {
         const g = q.groups[i];
         const card = mk('div', 'agy-p-qcard');
         const gHead = mk('div', 'agy-p-row');
         gHead.appendChild(mk('span', 'agy-p-qname', g.label));
-        if (q.activeFamily && g.id === q.activeFamily) {
-          gHead.appendChild(mk('span', 'agy-p-tag', '当前'));
-        }
+        if (q.activeFamily && g.id === q.activeFamily) gHead.appendChild(mk('span', 'agy-p-tag', '当前'));
         card.appendChild(gHead);
         renderBucketLine(card, '5H 限额', g.fiveHour);
         renderBucketLine(card, '周限额', g.weekly);
@@ -1228,15 +1363,10 @@ export function buildClientScript(options = {}) {
     const acts = mk('div', 'agy-p-acts');
     const refBtn = mk('button', 'agy-p-btn', '刷新');
     refBtn.type = 'button';
-    refBtn.addEventListener('click', () => {
-      pollSameOriginMetrics(true);
-    });
+    refBtn.addEventListener('click', () => { pollSameOriginMetrics(true); });
     const closeBtn = mk('button', 'agy-p-btn', '收起');
     closeBtn.type = 'button';
-    closeBtn.addEventListener('click', () => {
-      popoverOpen = false;
-      renderPopover();
-    });
+    closeBtn.addEventListener('click', () => { popoverOpen = false; renderPopover(); });
     acts.appendChild(refBtn);
     acts.appendChild(closeBtn);
     foot.appendChild(acts);
@@ -1244,12 +1374,7 @@ export function buildClientScript(options = {}) {
   }
 
   function isDualWindowQuota(q) {
-    return Boolean(
-      q &&
-        Array.isArray(q.groups) &&
-        q.groups.length > 0 &&
-        q.groups.some((g) => g && (g.fiveHour || g.weekly)),
-    );
+    return Boolean(q && Array.isArray(q.groups) && q.groups.length > 0 && q.groups.some((g) => g && (g.fiveHour || g.weekly)));
   }
 
   function updateLedger(ledgerPayload) {
@@ -1268,17 +1393,12 @@ export function buildClientScript(options = {}) {
 
   function updateMetrics(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return;
-    if (
-      currentMetrics &&
-      isDualWindowQuota(currentMetrics.quota) &&
-      snapshot.quota &&
-      !isDualWindowQuota(snapshot.quota)
-    ) {
+    if (currentMetrics && isDualWindowQuota(currentMetrics.quota) && snapshot.quota && !isDualWindowQuota(snapshot.quota)) {
       snapshot = { ...snapshot, quota: currentMetrics.quota };
     }
     currentMetrics = snapshot;
     syncMetricsBar();
-    if (popoverOpen) renderPopover();
+    if (popoverOpen && activeTab === 'current') renderPopover();
   }
 
   function syncPill() {
@@ -1288,8 +1408,8 @@ export function buildClientScript(options = {}) {
     labelEl.textContent = enabled ? '中文' : 'EN';
     statusDotEl.style.background = enabled ? '#22c55e' : '#94a3b8';
     pillEl.title = enabled
-      ? 'Antigravity 汉化已开启（已译 ' + counts.total + ' 处 · 词库 ' + exactKeys.length + ' 条）· 点击或按 Alt+Shift+Z 切换原版'
-      : 'Antigravity 汉化已关闭（已无损还原）· 点击或按 Alt+Shift+Z 开启中文';
+      ? 'Antigravity 汉化已开启（已译 ' + counts.total + ' 处）· 点击或按 Alt+Shift+Z 切换原版'
+      : 'Antigravity 汉化已关闭（0 开销）· 点击或按 Alt+Shift+Z 开启中文';
   }
 
   function setEnabled(next) {
@@ -1299,18 +1419,20 @@ export function buildClientScript(options = {}) {
       return enabled;
     }
     enabled = target;
-    try {
-      win.localStorage?.setItem?.(STORAGE_KEY, enabled ? '1' : '0');
-    } catch {
-      // Ignore storage write error
-    }
+    try { win.localStorage?.setItem?.(STORAGE_KEY, enabled ? '1' : '0'); } catch {}
     if (enabled) {
+      startObserver();
       applyFullPass();
     } else {
       pendingNodes.clear();
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
       restoreAll();
       syncPill();
     }
+    applyThemePrefs();
     return enabled;
   }
 
@@ -1347,121 +1469,144 @@ export function buildClientScript(options = {}) {
           if (r.left < minRightClusterX) minRightClusterX = r.left;
         }
       }
-      if (minRightClusterX < vw) {
-        rightPx = Math.max(120, Math.round(vw - minRightClusterX + 8));
-      }
+      if (minRightClusterX < vw) rightPx = Math.max(120, Math.round(vw - minRightClusterX + 8));
     }
     dockEl.style.right = rightPx + 'px';
-    if (popoverEl) {
-      popoverEl.style.right = Math.max(16, rightPx) + 'px';
-    }
+    if (popoverEl) popoverEl.style.right = Math.max(16, rightPx) + 'px';
   }
 
   function mountUi() {
     if (!CFG.showToggle || !doc.head || !doc.body) return;
-
-    for (const id of [STYLE_ID, DOCK_ID, PILL_ID, POPOVER_ID]) {
+    for (const id of [STYLE_ID, THEME_STYLE_ID, DOCK_ID, PILL_ID, POPOVER_ID, 'agy-zh-toast-v1']) {
       const old = doc.getElementById?.(id);
       if (old) old.remove();
     }
+
+    const themeStyle = doc.createElement('style');
+    themeStyle.id = THEME_STYLE_ID;
+    themeStyle.setAttribute('data-agy-zh-ui', '1');
+    themeStyle.textContent = CFG.themeCss;
+    doc.head.appendChild(themeStyle);
 
     const style = doc.createElement('style');
     style.id = STYLE_ID;
     style.setAttribute('data-agy-zh-ui', '1');
     style.textContent =
-      '#' + DOCK_ID + '{' +
-      'position:fixed;top:11px;right:204px;z-index:2147483000;' +
-      '-webkit-app-region:no-drag;' +
-      'display:inline-flex;align-items:center;gap:2px;' +
-      'height:28px;padding:0 5px;border-radius:999px;' +
-      'border:1px solid rgba(148,163,184,0.24);' +
-      'background:rgba(15,23,42,0.78);color:#f1f5f9;' +
-      'font:500 11.5px/1 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
-      'backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);' +
-      'box-shadow:0 2px 10px rgba(0,0,0,0.18);user-select:none;' +
+      '@keyframes agyPopIn{from{opacity:0;transform:translateY(-5px) scale(.985)}to{opacity:1;transform:none}}' +
+      '#' + DOCK_ID + '[data-mode="dark"],#' + POPOVER_ID + '[data-mode="dark"],.agy-toast[data-mode="dark"]{' +
+      '--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(15,23,42,0.96);--agy-card:rgba(30,41,59,0.68);--agy-sub:rgba(15,23,42,0.58);' +
+      '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.22);--agy-acc:#38bdf8;' +
+      '--agy-shadow:0 4px 16px rgba(0,0,0,0.28);--agy-pop-shadow:0 18px 44px rgba(0,0,0,0.5);' +
       '}' +
+      '#' + DOCK_ID + '[data-mode="light"],#' + POPOVER_ID + '[data-mode="light"],.agy-toast[data-mode="light"]{' +
+      '--agy-bg:rgba(255,255,255,0.88);--agy-pop:rgba(255,255,255,0.97);--agy-card:rgba(241,245,249,0.86);--agy-sub:rgba(248,250,252,0.95);' +
+      '--agy-ink:#0f172a;--agy-ink2:#334155;--agy-mut:#64748b;--agy-line:rgba(15,23,42,0.11);--agy-acc:#0284c7;' +
+      '--agy-shadow:0 2px 10px rgba(15,23,42,0.08);--agy-pop-shadow:0 16px 40px rgba(15,23,42,0.14);' +
+      '}' +
+      '#' + DOCK_ID + '{' +
+      'position:fixed;top:11px;right:204px;z-index:2147483000;-webkit-app-region:no-drag;' +
+      'display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 5px;border-radius:999px;overflow:hidden;' +
+      'border:1px solid var(--agy-line);background:var(--agy-bg);color:var(--agy-ink);' +
+      'font:500 11.5px/1 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
+      'backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:var(--agy-shadow);user-select:none;' +
+      '}' +
+      '.agy-dock-prog{position:absolute;left:10px;right:10px;bottom:0;height:2px;border-radius:2px;background:rgba(148,163,184,0.14);pointer-events:none;overflow:hidden;}' +
+      '.agy-dock-prog-fill{height:100%;width:0;border-radius:2px;transition:width .35s ease,background .35s ease;}' +
       '#' + PILL_ID + ',#' + METRICS_BTN_ID + '{' +
-      '-webkit-app-region:no-drag;' +
-      'display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 7px;' +
-      'border:none;border-radius:999px;background:transparent;color:inherit;' +
-      'font:inherit;cursor:pointer;transition:background .14s ease;' +
+      '-webkit-app-region:no-drag;display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 7px;' +
+      'border:none;border-radius:999px;background:transparent;color:inherit;font:inherit;cursor:pointer;transition:background .14s ease;' +
       '}' +
       '#' + PILL_ID + ':hover,#' + METRICS_BTN_ID + ':hover{background:rgba(148,163,184,0.16);}' +
       '#' + DOCK_ID + ' .agy-zh-dot{width:6px;height:6px;border-radius:50%;display:inline-block;}' +
-      '#' + DOCK_ID + ' .agy-d-sep{width:1px;height:13px;background:rgba(148,163,184,0.26);margin:0 1px;}' +
+      '#' + DOCK_ID + ' .agy-d-sep{width:1px;height:13px;background:var(--agy-line);margin:0 1px;}' +
       '.agy-m-item{display:inline-flex;align-items:center;gap:5px;}' +
-      '.agy-m-item+.agy-m-item::before{content:"·";opacity:.42;color:#94a3b8;}' +
-      '.agy-m-spd{color:#38bdf8;font-variant-numeric:tabular-nums;}' +
-      '.agy-m-ctx{color:#e2e8f0;font-variant-numeric:tabular-nums;}' +
-      '.agy-m-amber{color:#fbbf24;font-variant-numeric:tabular-nums;}' +
-      '.agy-m-red{color:#f87171;font-variant-numeric:tabular-nums;}' +
-      '.agy-m-cache{color:#4ade80;font-variant-numeric:tabular-nums;}' +
-      '.agy-m-quota{color:#c084fc;font-variant-numeric:tabular-nums;}' +
-      '.agy-m-dim{color:#94a3b8;}' +
+      '.agy-m-item+.agy-m-item::before{content:"·";opacity:.42;color:var(--agy-mut);}' +
+      '.agy-m-spd{color:var(--agy-acc);font-variant-numeric:tabular-nums;font-weight:600;}' +
+      '.agy-m-ctx{color:var(--agy-ink);font-variant-numeric:tabular-nums;}' +
+      '.agy-m-amber{color:#d97706;font-variant-numeric:tabular-nums;font-weight:600;}' +
+      '.agy-m-red{color:#ef4444;font-variant-numeric:tabular-nums;font-weight:600;}' +
+      '.agy-m-cache{color:#16a34a;font-variant-numeric:tabular-nums;}' +
+      '.agy-m-quota{color:#9333ea;font-variant-numeric:tabular-nums;}' +
+      '#' + DOCK_ID + '[data-mode="dark"] .agy-m-cache,#' + POPOVER_ID + '[data-mode="dark"] .agy-m-cache{color:#4ade80;}' +
+      '#' + DOCK_ID + '[data-mode="dark"] .agy-m-quota{color:#c084fc;}' +
+      '#' + DOCK_ID + '[data-mode="dark"] .agy-m-amber{color:#fbbf24;}' +
+      '.agy-m-dim{color:var(--agy-mut);}' +
       '@media (max-width:1080px){#' + DOCK_ID + ' .agy-m-opt{display:none;}}' +
       '#' + POPOVER_ID + '{' +
-      'position:fixed;top:46px;right:204px;z-index:2147483001;width:368px;max-width:calc(100vw - 32px);' +
-      '-webkit-app-region:no-drag;' +
-      'padding:13px 14px;border-radius:14px;border:1px solid rgba(148,163,184,0.26);' +
-      'background:rgba(15,23,42,0.95);color:#f1f5f9;' +
+      'position:fixed;top:46px;right:204px;z-index:2147483001;width:374px;max-width:calc(100vw - 32px);-webkit-app-region:no-drag;' +
+      'padding:13px 14px;border-radius:15px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);' +
       'font:400 12px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
-      'backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);' +
-      'box-shadow:0 16px 40px rgba(0,0,0,0.45);display:none;' +
+      'backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:var(--agy-pop-shadow);display:none;animation:agyPopIn .14s ease;' +
       '}' +
-      '.agy-p-tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border-radius:9px;background:rgba(30,41,59,0.75);margin-bottom:10px;}' +
-      '.agy-p-tab{border:none;border-radius:7px;padding:5px 8px;background:transparent;color:#94a3b8;font:500 12px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
-      '.agy-p-tab.is-on{background:rgba(56,189,248,0.2);color:#f8fafc;}' +
-      '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;}' +
-      '.agy-acc-pills{display:flex;gap:4px;}' +
-      '.agy-acc-pill{padding:3px 7px;border-radius:6px;border:1px solid rgba(148,163,184,0.2);background:transparent;color:#94a3b8;font-size:11px;cursor:pointer;}' +
-      '.agy-acc-pill.is-on{border-color:rgba(56,189,248,0.6);background:rgba(56,189,248,0.16);color:#e0f2fe;}' +
-      '.agy-acc-best{padding:6px 9px;border-radius:8px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.25);color:#86efac;font-size:11px;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.agy-acc-empty{padding:16px 8px;text-align:center;color:#94a3b8;font-size:11.5px;}' +
-      '.agy-acc-list{max-height:340px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px;}' +
-      '.agy-acc-card{padding:8px 9px;border-radius:10px;background:rgba(30,41,59,0.62);border:1px solid rgba(148,163,184,0.16);}' +
-      '.agy-acc-card.is-cur{border-color:rgba(56,189,248,0.45);}' +
-      '.agy-acc-id{display:flex;align-items:center;gap:5px;min-width:0;flex:1;}' +
-      '.agy-acc-mail{font-size:11.5px;font-weight:600;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.agy-acc-pin-tag{font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(251,191,36,0.2);color:#fde68a;}' +
-      '.agy-acc-ops{display:flex;gap:3px;flex-shrink:0;}' +
-      '.agy-mini-btn{padding:1px 5px;border-radius:5px;border:1px solid rgba(148,163,184,0.2);background:transparent;color:#94a3b8;font-size:10px;cursor:pointer;}' +
-      '.agy-mini-btn:hover{color:#fff;border-color:rgba(148,163,184,0.5);}' +
-      '.agy-mini-del:hover{color:#fca5a5;border-color:rgba(248,113,113,0.5);}' +
-      '.agy-acc-stack{display:flex;flex-direction:column;gap:6px;margin-top:6px;}' +
-      '.agy-acc-col{padding:6px 8px;border-radius:7px;background:rgba(15,23,42,0.55);}' +
-      '.agy-acc-tok{font-size:10.5px;color:#7dd3fc;margin-top:5px;font-variant-numeric:tabular-nums;}' +
-      '.agy-acc-fam{font-size:10.5px;font-weight:600;color:#cbd5e1;margin-bottom:3px;}' +
-      '.agy-acc-wrow{margin-top:3px;}' +
-      '.agy-bar-thin{height:4px;margin-top:3px;}' +
-      '.agy-acc-rec{font-size:10.5px;color:#34d399;font-weight:600;}' +
-      '.agy-acc-meta{font-size:10.5px;color:#64748b;margin-top:5px;}' +
-      '.agy-acc-up{margin-top:4px;font-size:11px;}' +
-      '.agy-acc-up-l{color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px;}' +
+      '.agy-p-tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;padding:3px;border-radius:10px;background:var(--agy-card);margin-bottom:10px;}' +
+      '.agy-p-tab{border:none;border-radius:7px;padding:5px 6px;background:transparent;color:var(--agy-mut);font:500 11.5px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
+      '.agy-p-tab.is-on{background:var(--agy-pop);color:var(--agy-ink);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,0.12);}' +
       '.agy-p-head{margin-bottom:10px;}' +
       '.agy-p-title-wrap{display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
-      '.agy-p-title{font-size:13px;font-weight:600;color:#f8fafc;}' +
-      '.agy-p-badge{font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(56,189,248,0.18);color:#7dd3fc;}' +
-      '.agy-p-sub{font-size:11px;color:#94a3b8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.agy-p-title{font-size:13px;font-weight:650;color:var(--agy-ink);}' +
+      '.agy-p-badge{font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(56,189,248,0.16);color:var(--agy-acc);}' +
+      '.agy-p-sub{font-size:11px;color:var(--agy-mut);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
       '.agy-p-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;}' +
-      '.agy-p-card{padding:8px 10px;border-radius:10px;background:rgba(30,41,59,0.72);border:1px solid rgba(148,163,184,0.14);}' +
-      '.agy-p-k{font-size:11px;color:#94a3b8;}' +
-      '.agy-p-v{font-size:15px;font-weight:600;color:#f8fafc;margin-top:2px;font-variant-numeric:tabular-nums;}' +
-      '.agy-p-s{font-size:11px;color:#64748b;margin-top:2px;}' +
-      '.agy-p-sec{padding-top:8px;margin-top:8px;border-top:1px solid rgba(148,163,184,0.14);}' +
+      '.agy-p-card{padding:8px 10px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-p-k{font-size:11px;color:var(--agy-mut);}' +
+      '.agy-p-v{font-size:15px;font-weight:650;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;}' +
+      '.agy-p-s{font-size:11px;color:var(--agy-mut);margin-top:2px;}' +
+      '.agy-p-sec{padding-top:8px;margin-top:8px;border-top:1px solid var(--agy-line);}' +
       '.agy-p-row{display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
-      '.agy-p-val-sm{font-size:11px;color:#cbd5e1;font-variant-numeric:tabular-nums;}' +
-      '.agy-p-bar{height:5px;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;margin-top:5px;}' +
+      '.agy-p-val-sm{font-size:11px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;}' +
+      '.agy-p-bar{height:5px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-top:5px;}' +
       '.agy-p-fill{height:100%;border-radius:999px;transition:width .25s ease;}' +
-      '.agy-p-tot-line{font-size:11px;color:#cbd5e1;margin-top:3px;}' +
-      '.agy-p-qcard{margin-top:7px;padding:7px 9px;border-radius:9px;background:rgba(30,41,59,0.58);border:1px solid rgba(148,163,184,0.14);}' +
-      '.agy-p-qname{font-size:11.5px;color:#f8fafc;font-weight:600;}' +
-      '.agy-p-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:rgba(34,197,94,0.18);color:#86efac;}' +
+      '.agy-p-tot-line{font-size:11px;color:var(--agy-ink2);margin-top:3px;}' +
+      '.agy-p-qcard{margin-top:7px;padding:8px 10px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-p-qname{font-size:11.5px;color:var(--agy-ink);font-weight:600;}' +
+      '.agy-p-tag{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(34,197,94,0.16);color:#16a34a;}' +
+      '#' + POPOVER_ID + '[data-mode="dark"] .agy-p-tag{color:#86efac;}' +
       '.agy-p-bwrap{margin-top:5px;}' +
-      '.agy-p-blbl{font-size:11px;color:#94a3b8;}' +
-      '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;margin-top:10px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.14);}' +
+      '.agy-p-blbl{font-size:11px;color:var(--agy-mut);}' +
+      '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;margin-top:10px;padding-top:8px;border-top:1px solid var(--agy-line);}' +
       '.agy-p-acts{display:flex;gap:6px;}' +
-      '.agy-p-btn{padding:3px 9px;border-radius:6px;border:1px solid rgba(148,163,184,0.26);background:rgba(30,41,59,0.8);color:#e2e8f0;font-size:11px;cursor:pointer;}' +
-      '.agy-p-btn:hover{border-color:rgba(56,189,248,0.6);color:#fff;}';
+      '.agy-p-btn{padding:3px 9px;border-radius:7px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;cursor:pointer;}' +
+      '.agy-p-btn:hover{border-color:var(--agy-acc);color:var(--agy-acc);}' +
+      '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;}' +
+      '.agy-acc-pills{display:flex;flex-wrap:wrap;gap:4px;}' +
+      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:11px;cursor:pointer;}' +
+      '.agy-acc-pill.is-on{border-color:var(--agy-acc);background:rgba(56,189,248,0.14);color:var(--agy-acc);font-weight:600;}' +
+      '.agy-acc-best{padding:7px 9px;border-radius:9px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.28);color:#15803d;font-size:11px;font-weight:500;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;}' +
+      '#' + POPOVER_ID + '[data-mode="dark"] .agy-acc-best{color:#86efac;}' +
+      '.agy-acc-empty{padding:16px 8px;text-align:center;color:var(--agy-mut);font-size:11.5px;}' +
+      '.agy-acc-list{max-height:350px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:2px;}' +
+      '.agy-acc-card{padding:9px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-acc-card.is-cur{border-color:var(--agy-acc);}' +
+      '.agy-acc-id{display:flex;align-items:center;gap:4px;min-width:0;flex:1;}' +
+      '.agy-acc-mail{font-size:11.5px;font-weight:650;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;}' +
+      '.agy-acc-mail:hover{color:var(--agy-acc);}' +
+      '.agy-acc-pin-tag{font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.18);color:#d97706;}' +
+      '.agy-acc-grp-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(139,92,246,0.16);color:#8b5cf6;flex-shrink:0;}' +
+      '.agy-acc-ops{display:flex;gap:3px;flex-shrink:0;}' +
+      '.agy-mini-btn{padding:1px 5px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10px;cursor:pointer;}' +
+      '.agy-mini-btn:hover{color:var(--agy-ink);border-color:var(--agy-acc);}' +
+      '.agy-mini-del:hover{color:#ef4444;border-color:rgba(239,68,68,0.5);}' +
+      '.agy-acc-stack{display:flex;flex-direction:column;gap:6px;margin-top:7px;}' +
+      '.agy-acc-col{padding:6px 8px;border-radius:8px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-acc-fam{font-size:10.5px;font-weight:650;color:var(--agy-ink);margin-bottom:3px;}' +
+      '.agy-acc-wrow{margin-top:3px;}' +
+      '.agy-bar-thin{height:4px;margin-top:3px;}' +
+      '.agy-acc-rec{font-size:10.5px;color:#10b981;font-weight:600;}' +
+      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);margin-top:5px;font-variant-numeric:tabular-nums;}' +
+      '.agy-acc-meta{font-size:10.5px;color:var(--agy-mut);margin-top:4px;}' +
+      '.agy-set-sec{margin-bottom:11px;}' +
+      '.agy-theme-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px;}' +
+      '.agy-theme-chip{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:9px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;cursor:pointer;}' +
+      '.agy-theme-chip.is-on{border-color:var(--agy-acc);box-shadow:0 0 0 1px var(--agy-acc);font-weight:600;}' +
+      '.agy-swatch{width:14px;height:14px;border-radius:50%;border:1px solid rgba(128,128,128,0.35);flex-shrink:0;}' +
+      '.agy-adot{width:8px;height:8px;border-radius:50%;display:inline-block;}' +
+      '.agy-sw-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;margin-top:5px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);cursor:pointer;}' +
+      '.agy-sw-l{min-width:0;}' +
+      '.agy-sw-t{font-size:11.5px;font-weight:600;color:var(--agy-ink);}' +
+      '.agy-sw-d{font-size:10.5px;color:var(--agy-mut);}' +
+      '.agy-sw-chk{width:15px;height:15px;accent-color:var(--agy-acc);cursor:pointer;flex-shrink:0;}' +
+      '.agy-toast{position:fixed;top:48px;left:50%;transform:translateX(-50%) translateY(-6px);z-index:2147483002;padding:6px 13px;border-radius:999px;background:var(--agy-pop);color:var(--agy-ink);border:1px solid var(--agy-line);box-shadow:var(--agy-pop-shadow);font:500 12px/1.2 system-ui,sans-serif;opacity:0;pointer-events:none;transition:all .16s ease;}' +
+      '.agy-toast.is-show{opacity:1;transform:translateX(-50%) translateY(0);}';
     doc.head.appendChild(style);
 
     const dock = mk('div');
@@ -1470,7 +1615,6 @@ export function buildClientScript(options = {}) {
     const btn = mk('button');
     btn.id = PILL_ID;
     btn.type = 'button';
-
     const dot = mk('span', 'agy-zh-dot');
     const text = mk('span');
     btn.appendChild(dot);
@@ -1482,16 +1626,21 @@ export function buildClientScript(options = {}) {
     const mBtn = mk('button');
     mBtn.id = METRICS_BTN_ID;
     mBtn.type = 'button';
-    mBtn.title = '点击展开/收起实时 Token 吞吐与配额详情';
+    mBtn.title = '点击展开/收起实时监控、多号额度与外观设置';
     mBtn.addEventListener('click', () => {
       popoverOpen = !popoverOpen;
       renderPopover();
       if (popoverOpen) pollSameOriginMetrics(true);
     });
 
+    const prog = mk('div', 'agy-dock-prog');
+    const progFill = mk('div', 'agy-dock-prog-fill');
+    prog.appendChild(progFill);
+
     dock.appendChild(btn);
     dock.appendChild(sep);
     dock.appendChild(mBtn);
+    dock.appendChild(prog);
     doc.body.appendChild(dock);
 
     const pop = mk('div');
@@ -1500,11 +1649,14 @@ export function buildClientScript(options = {}) {
 
     dockEl = dock;
     pillEl = btn;
+    sepEl = sep;
     statusDotEl = dot;
     labelEl = text;
     metricsBtnEl = mBtn;
+    ctxTrackFillEl = progFill;
     popoverEl = pop;
 
+    applyThemePrefs();
     syncPill();
     syncMetricsBar();
     positionDockInTopbar();
@@ -1520,86 +1672,84 @@ export function buildClientScript(options = {}) {
   }
 
   function startObserver() {
-    if (typeof win.MutationObserver !== 'function') return;
+    if (observer || !enabled || typeof win.MutationObserver !== 'function') return;
     const root = doc.body || doc.documentElement;
     if (!root) return;
-
     observer = new win.MutationObserver((mutations) => {
       if (isApplying || !enabled || disposed) return;
       for (let i = 0; i < mutations.length; i += 1) {
         const m = mutations[i];
-        if (m.type === 'characterData' && m.target) {
-          pendingNodes.add(m.target);
-        } else if (m.type === 'attributes' && m.target) {
-          pendingNodes.add(m.target);
-        } else if (m.type === 'childList' && m.addedNodes) {
-          for (let j = 0; j < m.addedNodes.length; j += 1) {
-            pendingNodes.add(m.addedNodes[j]);
-          }
+        if (m.type === 'characterData' && m.target) pendingNodes.add(m.target);
+        else if (m.type === 'attributes' && m.target) pendingNodes.add(m.target);
+        else if (m.type === 'childList' && m.addedNodes) {
+          for (let j = 0; j < m.addedNodes.length; j += 1) pendingNodes.add(m.addedNodes[j]);
         }
       }
-      if (pendingNodes.size > 0) {
-        scheduleFlush();
-      }
+      if (pendingNodes.size > 0) scheduleFlush();
     });
-
     observer.observe(root, {
-      subtree: true,
-      childList: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ATTRS,
+      subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTRS,
     });
+  }
+
+  function startHostThemeWatcher() {
+    if (typeof win.MutationObserver !== 'function' || !doc.documentElement) return;
+    try {
+      hostThemeObserver = new win.MutationObserver(() => {
+        if (!disposed && prefs.theme === 'native') applyThemePrefs();
+      });
+      hostThemeObserver.observe(doc.documentElement, {
+        attributes: true, attributeFilter: ['style', 'class', 'data-theme'],
+      });
+    } catch {}
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
-    if (metricsTimer) {
-      clearInterval(metricsTimer);
-      metricsTimer = null;
-    }
+    if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = null; }
+    if (codeTimer) { clearInterval(codeTimer); codeTimer = null; }
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
     if (origFetch) {
-      try {
-        win.fetch = origFetch;
-      } catch {
-        // Ignore fetch restore error
-      }
+      try { win.fetch = origFetch; } catch {}
       origFetch = null;
     }
     cachedCsrfToken = null;
     if (rafId) {
-      if (typeof win.cancelAnimationFrame === 'function') {
-        win.cancelAnimationFrame(rafId);
-      } else {
-        clearTimeout(rafId);
-      }
+      if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(rafId);
+      else clearTimeout(rafId);
       rafId = 0;
     }
     pendingNodes.clear();
-    if (observer) {
-      observer.disconnect();
-      observer = null;
-    }
+    if (observer) { observer.disconnect(); observer = null; }
+    if (hostThemeObserver) { hostThemeObserver.disconnect(); hostThemeObserver = null; }
     win.removeEventListener?.('keydown', onKeyDown, true);
     win.removeEventListener?.('resize', positionDockInTopbar);
     doc.removeEventListener?.('click', onDocClickOutside, true);
+    doc.removeEventListener?.('input', onComposerKeyInput, true);
+    doc.removeEventListener?.('focusout', onComposerFocusOut, true);
     restoreAll();
-    if (dockEl) {
-      dockEl.remove();
-      dockEl = null;
+    const html = doc.documentElement;
+    if (html) {
+      html.removeAttribute('data-agy-theme');
+      html.removeAttribute('data-agy-accent');
+      html.removeAttribute('data-agy-eff-mode');
+      html.removeAttribute('data-agy-clean-diff');
     }
-    if (popoverEl) {
-      popoverEl.remove();
-      popoverEl = null;
+    if (doc.querySelectorAll) {
+      const bars = doc.querySelectorAll('.agy-code-bar[data-agy-zh-ui="1"]');
+      for (let i = 0; i < bars.length; i += 1) bars[i].remove();
+      const pres = doc.querySelectorAll('pre[data-agy-code-init="1"]');
+      for (let i = 0; i < pres.length; i += 1) {
+        pres[i].removeAttribute('data-agy-code-init');
+        pres[i].removeAttribute('data-agy-collapsed');
+      }
     }
-    pillEl = null;
-    metricsBtnEl = null;
-    const styleEl = doc.getElementById?.(STYLE_ID);
-    if (styleEl) styleEl.remove();
-    if (globalThis[GLOBAL_KEY] === api) {
-      delete globalThis[GLOBAL_KEY];
+    for (const id of [STYLE_ID, THEME_STYLE_ID, DOCK_ID, POPOVER_ID, 'agy-zh-toast-v1']) {
+      doc.getElementById?.(id)?.remove();
     }
+    dockEl = null; popoverEl = null; pillEl = null; metricsBtnEl = null; toastEl = null;
+    if (globalThis[GLOBAL_KEY] === api) delete globalThis[GLOBAL_KEY];
   }
 
   function getStats() {
@@ -1607,6 +1757,9 @@ export function buildClientScript(options = {}) {
     return {
       version: CFG.version,
       enabled,
+      theme: prefs.theme,
+      accent: prefs.accent,
+      effectiveMode: resolveEffectiveMode(),
       dictExactCount: exactKeys.length,
       dictPatternCount: compiledPatterns.length,
       translatedTextNodes: counts.textCount,
@@ -1624,6 +1777,13 @@ export function buildClientScript(options = {}) {
     isEnabled: () => enabled,
     setEnabled,
     toggle,
+    setTheme(id) {
+      prefs.theme = id;
+      savePrefs();
+      applyThemePrefs();
+      if (popoverOpen) renderPopover();
+    },
+    getPrefs: () => ({ ...prefs }),
     updateMetrics,
     getMetrics: () => currentMetrics,
     updateLedger,
@@ -1639,17 +1799,22 @@ export function buildClientScript(options = {}) {
     if (disposed) return;
     installPassiveFetchTap();
     mountUi();
+    startHostThemeWatcher();
     win.addEventListener?.('keydown', onKeyDown, true);
     win.addEventListener?.('resize', positionDockInTopbar);
     doc.addEventListener?.('click', onDocClickOutside, true);
-    startObserver();
+    doc.addEventListener?.('input', onComposerKeyInput, true);
+    doc.addEventListener?.('focusout', onComposerFocusOut, true);
     if (enabled) {
+      startObserver();
       applyFullPass();
     }
+    enhanceCodeBlocks();
     metricsTimer = setInterval(() => {
       positionDockInTopbar();
       pollSameOriginMetrics(false);
     }, 3500);
+    codeTimer = setInterval(enhanceCodeBlocks, 2500);
   }
 
   if (doc.readyState === 'loading' && typeof doc.addEventListener === 'function') {

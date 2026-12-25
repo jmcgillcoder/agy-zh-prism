@@ -1,6 +1,6 @@
 {
   "name": "agy-zh-prism",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "license": "GPL-3.0-only",
   "description": "Antigravity 轻量纯中文界面汉化、实时吞吐与多号云端额度插件（零依赖 CDP 注入）",
   "type": "module",

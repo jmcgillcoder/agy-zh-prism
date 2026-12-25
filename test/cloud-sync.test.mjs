@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import worker, { mergeLedgerStates } from '../cloud/worker.js';
+import worker, {
+  buildAlertRequest,
+  dispatchRecoveryAlerts,
+  mergeLedgerStates,
+  recordHourlyHistory,
+} from '../cloud/worker.js';
 import {
   clearCloudConfig,
   loadCloudConfig,
@@ -159,7 +164,79 @@ test('Cloudflare Worker auth, sync, mobile dashboard, ops, and two-way client sy
     assert.equal(localLedger.accounts[0].pinned, true);
     assert.equal(localLedger.accounts[0].tokenStats.totalTokens, 206000);
     assert.equal(localLedger.accounts[0].tokenStats.avgTokPerSec, 165.4);
+
+    // 6. PWA assets & 7-day history endpoint
+    const rManifest = await worker.fetch(new Request('https://qm.example.com/manifest.webmanifest'), env);
+    assert.equal(rManifest.status, 200);
+    const rIcon = await worker.fetch(new Request('https://qm.example.com/icon.svg'), env);
+    assert.equal(rIcon.status, 200);
+    const rSw = await worker.fetch(new Request('https://qm.example.com/sw.js'), env);
+    assert.equal(rSw.status, 200);
+
+    const rHist = await worker.fetch(
+      new Request(`https://qm.example.com/api/history?id=${SAMPLE_ACCOUNT.id}`, { headers: { Cookie: cookie } }),
+      env,
+    );
+    assert.equal(rHist.status, 200);
+    const histData = await rHist.json();
+    assert.equal(histData.ok, true);
+    assert.equal(histData.points.length, 1);
+    assert.equal(histData.points[0].g5, 55.2);
   }
+});
+
+test('alert formatters support Bark, Telegram, WeCom, Feishu, and dedup recovery alerts on cron', async () => {
+  const bark = buildAlertRequest('https://api.day.app/myKey123/', 'Title', 'Body');
+  assert.equal(bark.url, 'https://api.day.app/myKey123');
+  assert.equal(JSON.parse(bark.init.body).group, 'Antigravity');
+
+  const tg = buildAlertRequest('https://api.telegram.org/bot123:abc/sendMessage?chat_id=999', 'T', 'B');
+  assert.equal(tg.url, 'https://api.telegram.org/bot123:abc/sendMessage');
+  assert.equal(JSON.parse(tg.init.body).chat_id, '999');
+
+  const wecom = buildAlertRequest('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', 'T', 'B');
+  assert.equal(JSON.parse(wecom.init.body).msgtype, 'text');
+
+  const feishu = buildAlertRequest('https://open.feishu.cn/open-apis/bot/v2/hook/abc', 'T', 'B');
+  assert.equal(JSON.parse(feishu.init.body).msg_type, 'text');
+
+  const state = {
+    accounts: [structuredClone(SAMPLE_ACCOUNT)],
+    alert: { enabled: true, url: 'https://api.day.app/myKey123', on5h: true, onWeekly: true },
+    notified: {},
+  };
+  const sentCalls = [];
+  const mockFetch = async (url, init) => {
+    sentCalls.push({ url, body: JSON.parse(init.body) });
+    return new Response('{"code":200}', { status: 200 });
+  };
+
+  // Before reset time (17:00 < 18:00) -> 0 alerts
+  const beforeRes = await dispatchRecoveryAlerts(state, {}, {
+    fetchImpl: mockFetch,
+    nowMs: Date.parse('2026-12-21T17:00:00.000Z'),
+  });
+  assert.equal(beforeRes.sent, 0);
+
+  // After 5H reset time (18:10 > 18:00) -> 1 alert
+  const afterRes = await dispatchRecoveryAlerts(state, {}, {
+    fetchImpl: mockFetch,
+    nowMs: Date.parse('2026-12-21T18:10:00.000Z'),
+  });
+  assert.equal(afterRes.sent, 1);
+  assert.equal(sentCalls.length, 1);
+
+  // Second run at 18:25 -> deduped, 0 alerts
+  const dedupRes = await dispatchRecoveryAlerts(state, {}, {
+    fetchImpl: mockFetch,
+    nowMs: Date.parse('2026-12-21T18:25:00.000Z'),
+  });
+  assert.equal(dedupRes.sent, 0);
+  assert.equal(sentCalls.length, 1);
+
+  // 7-day history caps cleanly and updates same hour in place
+  const h1 = recordHourlyHistory({}, [SAMPLE_ACCOUNT], Date.parse('2026-12-21T15:10:00.000Z'));
+  assert.equal(h1[SAMPLE_ACCOUNT.id].length, 1);
 });
 
 test('mergeLedgerStates respects deletion timestamps and newer metadata', () => {

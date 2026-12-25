@@ -275,6 +275,7 @@ export function upsertAccountFromSnapshot(ledger, snapshot) {
     observedAt,
     metaUpdatedAt: existing?.metaUpdatedAt || null,
     pinned: Boolean(existing?.pinned),
+    groupName: String(existing?.groupName || '').slice(0, 30),
     note: String(existing?.note || '').slice(0, 60),
     groups: nextGroups,
     tokenStats,
@@ -318,6 +319,13 @@ export function applyLedgerOps(ledger, ops) {
         .replace(/[\x00-\x1f\x7f]/g, '')
         .trim()
         .slice(0, 60);
+      ledger.accounts[idx].metaUpdatedAt = nowIso;
+      changed = true;
+    } else if (op.op === 'group') {
+      ledger.accounts[idx].groupName = String(op.value || '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .trim()
+        .slice(0, 30);
       ledger.accounts[idx].metaUpdatedAt = nowIso;
       changed = true;
     } else if (op.op === 'delete') {

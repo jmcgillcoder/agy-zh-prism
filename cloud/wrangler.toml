@@ -2,6 +2,10 @@ name = "agy-quota-cloud"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 
+# 可选：每 15 分钟自动巡检一次，电脑关机时到点自动推 Bark / Telegram / Webhook 恢复提醒
+[triggers]
+crons = ["*/15 * * * *"]
+
 # 任选其一即可（直接复用你现有的 D1 数据库，或改用 KV）：
 # [[d1_databases]]
 # binding = "DB"
@@ -12,6 +16,7 @@ compatibility_date = "2026-01-01"
 # binding = "LEDGER_KV"
 # id = "<你的 KV namespace_id>"
 
-# 部署后通过 wrangler secret put 设置两个密钥：
+# 部署后通过 wrangler secret put 设置密钥：
 # wrangler secret put SYNC_TOKEN
 # wrangler secret put VIEW_PASSWORD
+# wrangler secret put ALERT_WEBHOOK_URL   # 可选，也可直接在网页看板「恢复提醒」里填
