@@ -115,6 +115,32 @@ function createMockDom() {
       this.title = '';
       this.nodeValue = '';
       this.textContent = '';
+      this.scrollTop = 0;
+      this.open = false;
+    }
+
+    matchesClass(sel) {
+      if (!sel || !sel.startsWith('.')) return false;
+      const cls = sel.slice(1);
+      return String(this.className || '').split(/\s+/).includes(cls);
+    }
+
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of n.childNodes || []) {
+          if (ch.nodeType === 1) {
+            if (ch.matchesClass(sel)) out.push(ch);
+            walk(ch);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
     }
 
     remove() {
@@ -140,6 +166,7 @@ function createMockDom() {
         byId.set(this.id, this);
       }
       if (k === 'title') this.title = String(v);
+      if (k === 'open') this.open = true;
     }
 
     removeAttribute(k) {
@@ -149,6 +176,7 @@ function createMockDom() {
         this.id = '';
       }
       if (k === 'title') this.title = '';
+      if (k === 'open') this.open = false;
     }
 
     getAttribute(k) {
@@ -167,6 +195,10 @@ function createMockDom() {
 
     click() {
       for (const fn of this.listeners.get('click') || []) fn();
+    }
+
+    trigger(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
     }
   }
 
@@ -799,4 +831,112 @@ test('account ledger v2 delta watermarks prevent multi-account double counting a
   assert.equal(s1.outputTokens, 1000);
   assert.equal(s2.calls, 2);
   assert.equal(s2.outputTokens, 800);
+});
+
+test('popover preserves cloud guide open state, accounts scroll position, and avoids idle DOM churn', () => {
+  const { doc, win } = createMockDom();
+  const sandbox = {
+    window: win,
+    document: doc,
+    globalThis: null,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+
+  const initialMetrics = {
+    ok: true,
+    updatedAt: Date.now() - 5000,
+    usage: {
+      calls: 4,
+      modelDisplayName: 'Gemini Neon',
+      lastTokPerSec: 180.5,
+      avgTokPerSec: 170.2,
+      lastTtftSec: 2.1,
+      lastStreamSec: 4.5,
+      lastOutputTokens: 810,
+      lastThinkingTokens: 300,
+      lastResponseTokens: 510,
+      lastCacheHitRate: 98.5,
+      avgCacheHitRate: 96.4,
+      contextUsed: 200000,
+      contextMax: 512000,
+      contextPct: 39.1,
+      totalInputTokens: 10000,
+      totalCacheReadTokens: 300000,
+      totalOutputTokens: 2500,
+      totalThinkingTokens: 900,
+    },
+    quota: {
+      planName: 'Pro',
+      activeFamily: 'gemini',
+      groups: [
+        { id: 'gemini', label: 'Gemini', fiveHour: { remainingPct: 60, resetTime: null }, weekly: { remainingPct: 80, resetTime: null } },
+      ],
+    },
+  };
+  const initialLedger = {
+    activeAccountId: 'a1',
+    accounts: [
+      { id: 'a1', email: 'one@example.com', observedAt: '2026-12-29T00:00:00Z', groups: [] },
+      { id: 'a2', email: 'two@example.com', observedAt: '2026-12-29T00:00:00Z', groups: [] },
+    ],
+  };
+  const initialCloudStatus = {
+    configured: true,
+    url: 'https://demo.workers.dev',
+    state: 'ok',
+    lastSyncAt: '2026-12-29T00:00:00Z',
+    accountCount: 2,
+  };
+
+  vm.runInContext(
+    buildClientScript({ initialMetrics, initialLedger, initialCloudStatus }),
+    sandbox,
+  );
+
+  const mBtn = doc.getElementById('agy-zh-metrics-btn-v1');
+  const pop = doc.getElementById('agy-zh-popover-v1');
+  mBtn.click();
+
+  // 1. Monitor tab: identical usage/quota poll updates timestamp in-place without rebuilding DOM
+  const kpiBefore = pop.querySelector('.agy-m-kpis');
+  assert.ok(kpiBefore, 'compact 4-col monitor KPI strip should render');
+  sandbox.__AGY_ZH__.updateMetrics({ ...initialMetrics, updatedAt: Date.now() });
+  assert.equal(pop.querySelector('.agy-m-kpis'), kpiBefore, 'idle metrics poll must not rebuild DOM');
+
+  // 2. Cloud tab: opening 3-step guide survives both unchanged AND changed updateCloudStatus polls
+  pop.querySelectorAll('.agy-p-tab')[2].click();
+  const guide1 = pop.querySelector('.agy-cs-guide');
+  assert.ok(guide1);
+  assert.equal(guide1.open, false);
+  guide1.open = true;
+  guide1.trigger('toggle');
+  // Unchanged poll -> does not rebuild DOM at all
+  sandbox.__AGY_ZH__.updateCloudStatus({ ...initialCloudStatus });
+  assert.equal(pop.querySelector('.agy-cs-guide'), guide1);
+  assert.equal(pop.querySelector('.agy-cs-guide').open, true);
+  // Real status update -> rebuilds DOM AND remembers open state!
+  sandbox.__AGY_ZH__.updateCloudStatus({ ...initialCloudStatus, lastSyncAt: '2026-12-29T00:05:00Z' });
+  assert.equal(pop.querySelector('.agy-cs-guide').open, true);
+
+  // 3. Accounts tab: scrollTop survives both unchanged AND changed updateLedger polls
+  pop.querySelectorAll('.agy-p-tab')[1].click();
+  const list1 = pop.querySelector('.agy-acc-list');
+  assert.ok(list1);
+  list1.scrollTop = 240;
+  // Unchanged poll -> does not rebuild DOM, scrollTop untouched
+  sandbox.__AGY_ZH__.updateLedger(JSON.parse(JSON.stringify(initialLedger)));
+  assert.equal(pop.querySelector('.agy-acc-list'), list1);
+  assert.equal(pop.querySelector('.agy-acc-list').scrollTop, 240);
+  // Changed ledger poll -> rebuilds DOM AND restores scrollTop!
+  const updatedLedger = JSON.parse(JSON.stringify(initialLedger));
+  updatedLedger.accounts[0].observedAt = '2026-12-29T00:10:00Z';
+  sandbox.__AGY_ZH__.updateLedger(updatedLedger);
+  assert.equal(pop.querySelector('.agy-acc-list').scrollTop, 240);
+
+  sandbox.__AGY_ZH__.dispose();
 });

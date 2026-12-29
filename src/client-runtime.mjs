@@ -1,7 +1,7 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.9.0';
+export const RUNTIME_VERSION = '0.9.1';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
@@ -189,6 +189,11 @@ export function buildClientScript(options = {}) {
   let cloudFormToken = '';
   let showTokenPlain = false;
   let cloudBusy = false;
+  let cloudGuideOpen = null;
+  let lastRenderedTab = null;
+  let lastLedgerSig = '';
+  let lastCloudStatusSig = '';
+  let lastMetricsDataSig = '';
   let hideEmails = false;
   let accTickCounter = 0;
   try {
@@ -1081,6 +1086,7 @@ export function buildClientScript(options = {}) {
         };
       } else if (op === 'delete') list.splice(idx, 1);
       currentLedger = { ...currentLedger, accounts: list };
+      lastLedgerSig = ledgerSigOf(currentLedger);
       if (popoverOpen) renderPopover();
     }
   }
@@ -1722,8 +1728,14 @@ export function buildClientScript(options = {}) {
     }
     container.appendChild(actBar);
 
+    const isGuideOpen = cloudGuideOpen !== null ? cloudGuideOpen : !cs.configured;
     const guide = mk('details', 'agy-cs-guide');
-    if (!cs.configured) guide.setAttribute('open', '');
+    if (isGuideOpen) guide.setAttribute('open', '');
+    guide.addEventListener('toggle', () => {
+      if (guide.open !== isGuideOpen || cloudGuideOpen !== null) {
+        cloudGuideOpen = Boolean(guide.open);
+      }
+    });
     guide.appendChild(mk('summary', 'agy-cs-sum', '3 步免费自建手机看板（Cloudflare Workers）'));
     const gBody = mk('div', 'agy-cs-steps');
     gBody.appendChild(mk('div', 'agy-cs-step', '1. 新建 Worker 并粘贴项目内 cloud/worker.js'));
@@ -1830,8 +1842,28 @@ export function buildClientScript(options = {}) {
     if (!popoverEl) return;
     if (metricsBtnEl) metricsBtnEl.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false');
     popoverEl.style.display = popoverOpen ? 'block' : 'none';
-    if (!popoverOpen) return;
+    if (!popoverOpen) {
+      lastRenderedTab = null;
+      return;
+    }
 
+    const keepScroll = lastRenderedTab === activeTab;
+    const prevPopScroll = keepScroll ? (popoverEl.scrollTop || 0) : 0;
+    const prevAccScroll = keepScroll ? (popoverEl.querySelector?.('.agy-acc-list')?.scrollTop || 0) : 0;
+
+    renderPopoverContent();
+
+    lastRenderedTab = activeTab;
+    if (keepScroll) {
+      if (prevPopScroll > 0) popoverEl.scrollTop = prevPopScroll;
+      const nextAccList = popoverEl.querySelector?.('.agy-acc-list');
+      if (nextAccList && prevAccScroll > 0) nextAccList.scrollTop = prevAccScroll;
+    } else {
+      popoverEl.scrollTop = 0;
+    }
+  }
+
+  function renderPopoverContent() {
     clearChildren(popoverEl);
     const u = currentMetrics?.usage || {};
     const q = currentMetrics?.quota || {};
@@ -1920,78 +1952,107 @@ export function buildClientScript(options = {}) {
       return;
     }
 
-    const head = mk('div', 'agy-p-head');
-    const titleWrap = mk('div', 'agy-p-title-wrap');
-    titleWrap.appendChild(mk('span', 'agy-p-title', '用量与吞吐监控'));
-    if (q.planName) titleWrap.appendChild(mk('span', 'agy-p-badge', q.planName));
-    head.appendChild(titleWrap);
+    // Compact 1-line model & plan header
+    const head = mk('div', 'agy-m-head');
     const modelLine = [u.modelDisplayName, u.responseModel].filter(Boolean).join(' · ') || '等待模型数据';
-    head.appendChild(mk('div', 'agy-p-sub', modelLine));
+    const mName = mk('span', 'agy-m-model', modelLine);
+    mName.title = modelLine;
+    head.appendChild(mName);
+    if (q.planName) head.appendChild(mk('span', 'agy-p-badge', q.planName));
     popoverEl.appendChild(head);
 
-    const grid = mk('div', 'agy-p-grid');
-    const addCard = (lbl, mainVal, subVal, valCls) => {
-      const card = mk('div', 'agy-p-card');
-      card.appendChild(mk('div', 'agy-p-k', lbl));
-      card.appendChild(mk('div', 'agy-p-v ' + (valCls || ''), mainVal));
-      card.appendChild(mk('div', 'agy-p-s', subVal));
-      grid.appendChild(card);
+    // Compact 4-column single-row KPI HUD strip
+    const kpis = mk('div', 'agy-m-kpis');
+    const addKpi = (lbl, mainVal, subVal, valCls, tip) => {
+      const cell = mk('div', 'agy-m-kpi');
+      if (tip) cell.title = tip;
+      cell.appendChild(mk('div', 'agy-m-kk', lbl));
+      cell.appendChild(mk('div', 'agy-m-kv ' + (valCls || ''), mainVal));
+      cell.appendChild(mk('div', 'agy-m-ks', subVal));
+      kpis.appendChild(cell);
     };
-    addCard('实时输出速度', u.lastTokPerSec != null ? u.lastTokPerSec + ' tok/s' : '--', u.avgTokPerSec != null ? '会话均值 ' + u.avgTokPerSec + ' tok/s' : '尚无流式样本', 'agy-m-spd');
-    addCard('首字延迟 (TTFT)', u.lastTtftSec != null ? u.lastTtftSec + 's' : '--', u.lastStreamSec != null ? '生成耗时 ' + u.lastStreamSec + 's' : '等待请求', '');
-    addCard('缓存命中率', u.lastCacheHitRate != null ? u.lastCacheHitRate + '%' : '--', u.avgCacheHitRate != null ? '会话累计 ' + u.avgCacheHitRate + '%' : '未命中缓存', 'agy-m-cache');
-    addCard('本轮输出 Token', u.lastOutputTokens ? fmtTokens(u.lastOutputTokens) : '--', '思考 ' + fmtTokens(u.lastThinkingTokens || 0) + ' · 正文 ' + fmtTokens(u.lastResponseTokens || 0), '');
-    popoverEl.appendChild(grid);
+    addKpi(
+      '速度',
+      u.lastTokPerSec != null ? u.lastTokPerSec + ' t/s' : '--',
+      u.avgTokPerSec != null ? '均 ' + u.avgTokPerSec : '无样本',
+      'agy-m-spd',
+      u.avgTokPerSec != null ? '实时输出速度 · 会话均值 ' + u.avgTokPerSec + ' tok/s' : '实时输出速度',
+    );
+    addKpi(
+      '首字',
+      u.lastTtftSec != null ? u.lastTtftSec + 's' : '--',
+      u.lastStreamSec != null ? '耗时 ' + u.lastStreamSec + 's' : '等待',
+      '',
+      '首字延迟 (TTFT)' + (u.lastStreamSec != null ? ' · 生成耗时 ' + u.lastStreamSec + 's' : ''),
+    );
+    addKpi(
+      '缓存',
+      u.lastCacheHitRate != null ? u.lastCacheHitRate + '%' : '--',
+      u.avgCacheHitRate != null ? '累计 ' + u.avgCacheHitRate + '%' : '未命中',
+      'agy-m-cache',
+      '缓存命中率' + (u.avgCacheHitRate != null ? ' · 会话累计 ' + u.avgCacheHitRate + '%' : ''),
+    );
+    addKpi(
+      '本轮',
+      u.lastOutputTokens ? fmtTokens(u.lastOutputTokens) : '--',
+      '思 ' + fmtTokens(u.lastThinkingTokens || 0) + ' · 正 ' + fmtTokens(u.lastResponseTokens || 0),
+      '',
+      '本轮输出 Token：思考 ' + fmtTokens(u.lastThinkingTokens || 0) + ' / 正文 ' + fmtTokens(u.lastResponseTokens || 0),
+    );
+    popoverEl.appendChild(kpis);
 
+    // Unified context window + session cumulative block
+    const ctxBox = mk('div', 'agy-m-ctxbox');
     if (u.contextMax > 0) {
-      const ctxBox = mk('div', 'agy-p-sec');
       const row = mk('div', 'agy-p-row');
-      row.appendChild(mk('span', 'agy-p-k', '上下文窗口占用'));
+      row.appendChild(mk('span', 'agy-p-k', '上下文窗口'));
       row.appendChild(mk('span', 'agy-p-val-sm', fmtTokens(u.contextUsed || 0) + ' / ' + fmtTokens(u.contextMax) + ' (' + (u.contextPct ?? 0) + '%)'));
       ctxBox.appendChild(row);
-      const track = mk('div', 'agy-p-bar');
+      const track = mk('div', 'agy-p-bar agy-m-bar');
       const fill = mk('div', 'agy-p-fill');
       const pct = Math.max(0, Math.min(100, Number(u.contextPct) || 0));
       fill.style.width = pct + '%';
       fill.style.background = pct >= 85 ? '#ef4444' : pct >= 60 ? '#f59e0b' : '#38bdf8';
       track.appendChild(fill);
       ctxBox.appendChild(track);
-      popoverEl.appendChild(ctxBox);
     }
+    const totText =
+      '会话 ' + (u.calls || 0) + ' 次 · 输入 ' + fmtTokens(u.totalInputTokens || 0) +
+      ' · 缓存 ' + fmtTokens(u.totalCacheReadTokens || 0) +
+      ' · 输出 ' + fmtTokens(u.totalOutputTokens || 0) +
+      ' (思 ' + fmtTokens(u.totalThinkingTokens || 0) + ')';
+    const totEl = mk('div', 'agy-m-tot', totText);
+    totEl.title = totText;
+    ctxBox.appendChild(totEl);
+    popoverEl.appendChild(ctxBox);
 
-    const totBox = mk('div', 'agy-p-sec');
-    totBox.appendChild(mk('div', 'agy-p-k', '当前会话累计（' + (u.calls || 0) + ' 次请求）'));
-    totBox.appendChild(
-      mk('div', 'agy-p-tot-line', '非缓存输入 ' + fmtTokens(u.totalInputTokens || 0) + ' · 缓存读 ' + fmtTokens(u.totalCacheReadTokens || 0) + ' · 输出 ' + fmtTokens(u.totalOutputTokens || 0) + '（思考 ' + fmtTokens(u.totalThinkingTokens || 0) + '）'),
-    );
-    popoverEl.appendChild(totBox);
-
+    // Compact single-container dual-pool quota block
     if (Array.isArray(q.groups) && q.groups.length > 0) {
-      const qBox = mk('div', 'agy-p-sec');
-      qBox.appendChild(mk('div', 'agy-p-k', '当前账号配额余量（5H / 周限）'));
-      const renderBucketLine = (containerEl, winLabel, bucket) => {
+      const qWrap = mk('div', 'agy-m-qwrap');
+      const renderBucketRow = (containerEl, winLabel, bucket) => {
         if (!bucket) return;
-        const bWrap = mk('div', 'agy-p-bwrap');
-        const top = mk('div', 'agy-p-row');
-        top.appendChild(mk('span', 'agy-p-blbl', winLabel));
-        const eta = bucket.remainingPct >= 99.9
-          ? '满额'
-          : bucket.resetTime
-            ? fmtResetClock(bucket.resetTime) + ' (' + fmtResetEta(bucket.resetTime) + ')'
-            : '';
-        top.appendChild(mk('span', 'agy-p-val-sm', bucket.remainingPct + '%' + (eta ? ' · ' + eta : '')));
-        bWrap.appendChild(top);
-        const bar = mk('div', 'agy-p-bar');
+        const iRow = mk('div', 'agy-w-inline');
+        iRow.appendChild(mk('span', 'agy-w-k', winLabel));
+        const bar = mk('div', 'agy-p-bar agy-w-bar');
         const fill = mk('div', 'agy-p-fill');
-        fill.style.width = Math.max(0, Math.min(100, bucket.remainingPct)) + '%';
-        fill.style.background = bucket.remainingPct <= 15 ? '#ef4444' : bucket.remainingPct <= 40 ? '#f59e0b' : '#22c55e';
+        const pct = Math.max(0, Math.min(100, bucket.remainingPct));
+        fill.style.width = pct + '%';
+        fill.style.background = pct <= 15 ? '#ef4444' : pct <= 40 ? '#f59e0b' : '#22c55e';
         bar.appendChild(fill);
-        bWrap.appendChild(bar);
-        containerEl.appendChild(bWrap);
+        iRow.appendChild(bar);
+        const isFull = bucket.remainingPct >= 99.9;
+        const clock = !isFull && bucket.resetTime ? fmtResetClock(bucket.resetTime) : '';
+        const txt = isFull ? '100%' : bucket.remainingPct + '%' + (clock ? ' · ' + clock : '');
+        const vCls = pct <= 15 ? ' is-bad' : pct <= 40 ? ' is-warn' : '';
+        const valEl = mk('span', 'agy-w-v' + vCls, txt);
+        if (isFull) valEl.title = '满额可用';
+        else if (bucket.resetTime) valEl.title = '预计 ' + fmtResetEta(bucket.resetTime) + '重置';
+        iRow.appendChild(valEl);
+        containerEl.appendChild(iRow);
       };
       for (let i = 0; i < q.groups.length; i += 1) {
         const g = q.groups[i];
-        const card = mk('div', 'agy-p-qcard');
+        const famEl = mk('div', 'agy-m-qfam');
         const gHead = mk('div', 'agy-p-row');
         const gL = mk('div', 'agy-fam-l');
         const gd = mk('span', 'agy-fdot');
@@ -2000,16 +2061,16 @@ export function buildClientScript(options = {}) {
         gL.appendChild(mk('span', 'agy-p-qname', g.label));
         gHead.appendChild(gL);
         if (q.activeFamily && g.id === q.activeFamily) gHead.appendChild(mk('span', 'agy-p-tag', '当前'));
-        card.appendChild(gHead);
-        renderBucketLine(card, '5H 限额', g.fiveHour);
-        renderBucketLine(card, '周限额', g.weekly);
-        qBox.appendChild(card);
+        famEl.appendChild(gHead);
+        renderBucketRow(famEl, '5H', g.fiveHour);
+        renderBucketRow(famEl, '周', g.weekly);
+        qWrap.appendChild(famEl);
       }
-      popoverEl.appendChild(qBox);
+      popoverEl.appendChild(qWrap);
     }
 
     const foot = mk('div', 'agy-p-foot');
-    foot.appendChild(mk('span', 'agy-p-s', '更新于 ' + fmtClock(currentMetrics?.updatedAt)));
+    foot.appendChild(mk('span', 'agy-p-s agy-p-upd', '更新于 ' + fmtClock(currentMetrics?.updatedAt)));
     const acts = mk('div', 'agy-p-acts');
     const refBtn = mk('button', 'agy-p-btn', '刷新');
     refBtn.type = 'button';
@@ -2023,16 +2084,41 @@ export function buildClientScript(options = {}) {
     popoverEl.appendChild(foot);
   }
 
+  function ledgerSigOf(l) {
+    try { return JSON.stringify(l || null); } catch { return ''; }
+  }
+
+  function cloudSigOf(s) {
+    try {
+      return JSON.stringify([
+        Boolean(s?.configured),
+        s?.url || '',
+        s?.state || '',
+        s?.lastSyncAt || '',
+        s?.lastError || '',
+        Number(s?.accountCount) || 0,
+      ]);
+    } catch { return ''; }
+  }
+
+  function metricsDataSigOf(m) {
+    try { return JSON.stringify([m?.usage || null, m?.quota || null]); } catch { return ''; }
+  }
+
   function isDualWindowQuota(q) {
     return Boolean(q && Array.isArray(q.groups) && q.groups.length > 0 && q.groups.some((g) => g && (g.fiveHour || g.weekly)));
   }
 
   function updateLedger(ledgerPayload) {
     if (!ledgerPayload || !Array.isArray(ledgerPayload.accounts)) return;
-    currentLedger = {
+    const next = {
       activeAccountId: ledgerPayload.activeAccountId || currentLedger?.activeAccountId || null,
       accounts: ledgerPayload.accounts,
     };
+    const sig = ledgerSigOf(next);
+    if (sig && sig === lastLedgerSig) return;
+    lastLedgerSig = sig;
+    currentLedger = next;
     if (popoverOpen && activeTab === 'accounts' && !isPopoverInputFocused() && !editingAccId) {
       renderPopover();
     }
@@ -2042,14 +2128,17 @@ export function buildClientScript(options = {}) {
     if (!statusPayload || typeof statusPayload !== 'object') return;
     const wasBusy = cloudBusy;
     cloudBusy = false;
+    const sig = cloudSigOf(statusPayload);
+    const changed = !sig || sig !== lastCloudStatusSig;
+    lastCloudStatusSig = sig;
     currentCloudStatus = statusPayload;
     if (!cloudFormUrl && statusPayload.url) cloudFormUrl = statusPayload.url;
-    syncCloudDot();
+    if (changed || wasBusy) syncCloudDot();
     if (wasBusy) {
       if (statusPayload.state === 'ok') showToast('云端同步成功（共 ' + statusPayload.accountCount + ' 个账号）');
       else if (statusPayload.state === 'error') showToast('云端同步失败：' + (statusPayload.lastError || '请检查配置'));
     }
-    if (popoverOpen && activeTab === 'cloud' && !isPopoverInputFocused()) {
+    if ((changed || wasBusy) && popoverOpen && activeTab === 'cloud' && !isPopoverInputFocused()) {
       renderPopover();
     }
   }
@@ -2069,9 +2158,18 @@ export function buildClientScript(options = {}) {
     if (currentMetrics && isDualWindowQuota(currentMetrics.quota) && snapshot.quota && !isDualWindowQuota(snapshot.quota)) {
       snapshot = { ...snapshot, quota: currentMetrics.quota };
     }
+    const sig = metricsDataSigOf(snapshot);
+    const dataChanged = !sig || sig !== lastMetricsDataSig;
+    lastMetricsDataSig = sig;
     currentMetrics = snapshot;
-    syncMetricsBar();
-    if (popoverOpen && activeTab === 'current') renderPopover();
+    if (dataChanged) syncMetricsBar();
+    if (popoverOpen && activeTab === 'current') {
+      if (dataChanged) renderPopover();
+      else {
+        const updEl = popoverEl?.querySelector?.('.agy-p-upd');
+        if (updEl) updEl.textContent = '更新于 ' + fmtClock(currentMetrics?.updatedAt);
+      }
+    }
   }
 
   function syncPill() {
@@ -2222,7 +2320,7 @@ export function buildClientScript(options = {}) {
     if (!popoverEl || !anchorRect) return;
     const vw = Number(win.innerWidth) || 0;
     const vh = Number(win.innerHeight) || 0;
-    const popW = Math.min(420, Math.max(280, vw - 24));
+    const popW = Math.min(392, Math.max(280, vw - 24));
     const popLeft = Math.max(12, Math.min(vw - popW - 12, Math.round(anchorRect.right - popW)));
     const bottomPx = Math.max(12, Math.round(vh - anchorRect.top + 8));
     popoverEl.setAttribute('data-pos', 'composer');
@@ -2407,42 +2505,44 @@ export function buildClientScript(options = {}) {
       '.agy-m-dim{color:var(--agy-mut);}' +
       '@media (max-width:1120px){#' + DOCK_ID + '[data-pos="topbar"] .agy-t-md,#' + DOCK_ID + '[data-pos="topbar"] .agy-t-sm{display:none;}}' +
       '#' + POPOVER_ID + '{' +
-      'position:fixed;top:46px;right:204px;z-index:2147483001;width:420px;max-width:calc(100vw - 24px);box-sizing:border-box;overflow-x:hidden;overscroll-behavior:contain;-webkit-app-region:no-drag;' +
-      'padding:13px 14px;border-radius:16px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);transform-origin:top right;' +
-      'font:400 12px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
+      'position:fixed;top:46px;right:204px;z-index:2147483001;width:392px;max-width:calc(100vw - 24px);box-sizing:border-box;overflow-x:hidden;overscroll-behavior:contain;-webkit-app-region:no-drag;' +
+      'padding:10px 12px;border-radius:14px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);transform-origin:top right;' +
+      'font:400 12px/1.4 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
       'backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:var(--agy-pop-shadow);display:none;' +
       '}' +
-      '.agy-p-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:3px;border-radius:10px;background:var(--agy-card);margin-bottom:11px;}' +
-      '.agy-p-tab{border:none;border-radius:7px;padding:5px 4px;background:transparent;color:var(--agy-mut);font:500 11.5px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
+      '.agy-p-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;padding:2px;border-radius:9px;background:var(--agy-card);margin-bottom:8px;}' +
+      '.agy-p-tab{border:none;border-radius:7px;padding:4px 4px;background:transparent;color:var(--agy-mut);font:500 11.5px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
       '.agy-p-tab:hover{color:var(--agy-ink);}' +
-      '.agy-p-tab.is-on{background:var(--agy-pop);color:var(--agy-ink);font-weight:650;box-shadow:0 1px 4px rgba(0,0,0,0.12);}' +
-      '.agy-p-head{margin-bottom:10px;}' +
-      '.agy-p-title-wrap{display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
-      '.agy-p-title{font-size:13.5px;font-weight:650;color:var(--agy-ink);}' +
-      '.agy-p-badge{font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(56,189,248,0.16);color:var(--agy-acc);flex-shrink:0;}' +
-      '.agy-p-sub{font-size:11px;color:var(--agy-mut);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.agy-p-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;}' +
-      '.agy-p-card{padding:9px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
-      '.agy-p-k{font-size:11px;color:var(--agy-mut);font-weight:500;}' +
-      '.agy-p-v{font-size:15.5px;font-weight:700;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;}' +
-      '.agy-p-s{font-size:10.5px;color:var(--agy-mut);margin-top:2px;}' +
-      '.agy-p-sec{padding-top:9px;margin-top:9px;border-top:1px solid var(--agy-line);}' +
+      '.agy-p-tab.is-on{background:var(--agy-pop);color:var(--agy-ink);font-weight:650;box-shadow:0 1px 3px rgba(0,0,0,0.1);}' +
+      '.agy-m-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;}' +
+      '.agy-m-model{font-size:11.5px;font-weight:600;color:var(--agy-ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}' +
+      '.agy-p-badge{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(56,189,248,0.16);color:var(--agy-acc);flex-shrink:0;}' +
+      '.agy-m-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);margin-bottom:7px;}' +
+      '.agy-m-kpi{padding:6px 7px;min-width:0;}' +
+      '.agy-m-kpi+.agy-m-kpi{border-left:1px solid var(--agy-line);}' +
+      '.agy-m-kk{font-size:10px;color:var(--agy-mut);line-height:1.2;}' +
+      '.agy-m-kv{font-size:13px;font-weight:700;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.2;}' +
+      '.agy-m-ks{font-size:9.5px;color:var(--agy-mut);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;line-height:1.2;}' +
+      '.agy-m-ctxbox{padding:6px 9px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);margin-bottom:7px;}' +
+      '.agy-m-bar{height:4px;margin-top:4px;}' +
+      '.agy-m-tot{font-size:10px;color:var(--agy-mut);margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;}' +
+      '.agy-m-qwrap{padding:7px 9px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-m-qfam+.agy-m-qfam{margin-top:6px;padding-top:6px;border-top:1px dashed var(--agy-line);}' +
+      '.agy-p-k{font-size:10.5px;color:var(--agy-mut);font-weight:500;}' +
+      '.agy-p-s{font-size:10.5px;color:var(--agy-mut);}' +
       '.agy-p-row{display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
-      '.agy-fam-l{display:flex;align-items:center;gap:6px;min-width:0;}' +
-      '.agy-fdot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}' +
-      '.agy-p-val-sm{font-size:11px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;white-space:nowrap;}' +
-      '.agy-p-bar{height:5px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-top:5px;}' +
+      '.agy-fam-l{display:flex;align-items:center;gap:5px;min-width:0;}' +
+      '.agy-fdot{width:6px;height:6px;border-radius:50%;flex-shrink:0;}' +
+      '.agy-p-val-sm{font-size:10.5px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;white-space:nowrap;}' +
+      '.agy-p-bar{height:4px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-top:4px;}' +
       '.agy-p-fill{height:100%;border-radius:999px;transition:width .25s ease;}' +
-      '.agy-p-tot-line{font-size:11px;color:var(--agy-ink2);margin-top:3px;font-variant-numeric:tabular-nums;}' +
-      '.agy-p-qcard{margin-top:7px;padding:8px 10px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
-      '.agy-p-qname{font-size:11.5px;color:var(--agy-ink);font-weight:650;}' +
-      '.agy-p-tag{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(34,197,94,0.16);color:#16a34a;flex-shrink:0;}' +
+      '.agy-p-qname{font-size:11px;color:var(--agy-ink);font-weight:650;}' +
+      '.agy-p-tag{font-size:9.5px;font-weight:600;padding:1px 5px;border-radius:999px;background:rgba(34,197,94,0.16);color:#16a34a;flex-shrink:0;}' +
       '#' + POPOVER_ID + '[data-mode="dark"] .agy-p-tag{color:#86efac;}' +
-      '.agy-p-bwrap{margin-top:6px;}' +
-      '.agy-p-blbl{font-size:11px;color:var(--agy-mut);}' +
-      '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:11px;padding-top:9px;border-top:1px solid var(--agy-line);}' +
-      '.agy-p-acts{display:flex;gap:6px;}' +
-      '.agy-p-btn{min-block-size:26px;padding:4px 10px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11.5px;font-weight:500;cursor:pointer;transition:border-color .14s,color .14s,background .14s,scale .12s;}' +
+      '.agy-p-blbl{font-size:10.5px;color:var(--agy-mut);}' +
+      '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding-top:7px;border-top:1px solid var(--agy-line);}' +
+      '.agy-p-acts{display:flex;gap:5px;}' +
+      '.agy-p-btn{min-block-size:24px;padding:3px 9px;border-radius:7px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;font-weight:500;cursor:pointer;transition:border-color .14s,color .14s,background .14s,scale .12s;}' +
       '.agy-p-btn:hover{border-color:var(--agy-acc);color:var(--agy-acc);}' +
       '.agy-p-btn:disabled{opacity:.55;cursor:not-allowed;}' +
       '.agy-p-btn-pri{background:var(--agy-acc);border-color:var(--agy-acc);color:#fff;}' +
@@ -2555,13 +2655,14 @@ export function buildClientScript(options = {}) {
       '.agy-field{margin-bottom:7px;}' +
       '.agy-field-lbl{display:block;font-size:11px;font-weight:500;color:var(--agy-ink2);margin-bottom:4px;}' +
       '.agy-cs-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;margin-bottom:10px;}' +
-      '.agy-cs-guide{padding:8px 10px;border-radius:10px;background:var(--agy-sub);border:1px dashed var(--agy-line);}' +
+      '.agy-cs-guide{interpolate-size:allow-keywords;padding:8px 10px;border-radius:10px;background:var(--agy-sub);border:1px dashed var(--agy-line);}' +
       '.agy-cs-sum{list-style:none;cursor:pointer;font-size:11px;font-weight:600;color:var(--agy-ink2);display:flex;align-items:center;gap:5px;}' +
       '.agy-cs-sum::before{content:"▸";display:inline-block;transition:rotate .18s;}' +
       '.agy-cs-guide[open]>.agy-cs-sum::before{rotate:90deg;}' +
-      '.agy-cs-guide::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout;}' +
+      '.agy-cs-guide::details-content{overflow:clip;contain:layout;}' +
       '.agy-cs-guide:not([open])::details-content{block-size:0;}' +
-      '@media (prefers-reduced-motion:no-preference){.agy-cs-guide::details-content{transition:block-size .24s ease,content-visibility .24s ease;transition-behavior:allow-discrete;}}' +
+      '.agy-cs-guide[open]::details-content{block-size:auto;}' +
+      '@media (prefers-reduced-motion:no-preference){.agy-cs-guide::details-content{transition:block-size .22s ease,content-visibility .22s ease;transition-behavior:allow-discrete;}}' +
       '.agy-cs-steps{padding-top:4px;}' +
       '.agy-cs-step{font-size:11px;color:var(--agy-mut);margin-top:3px;}' +
       '.agy-set-sec{margin-bottom:11px;}' +
@@ -2780,6 +2881,9 @@ export function buildClientScript(options = {}) {
 
   function boot() {
     if (disposed) return;
+    lastLedgerSig = ledgerSigOf(currentLedger);
+    lastCloudStatusSig = cloudSigOf(currentCloudStatus);
+    lastMetricsDataSig = metricsDataSigOf(currentMetrics);
     installPassiveFetchTap();
     repairStuckModelLabel();
     mountUi();
@@ -2795,7 +2899,7 @@ export function buildClientScript(options = {}) {
       positionDock();
       pollSameOriginMetrics(false);
       accTickCounter += 1;
-      if (accTickCounter % 4 === 0 && popoverOpen && activeTab === 'accounts' && !isPopoverInputFocused() && !editingAccId) {
+      if (accTickCounter % 4 === 0 && popoverOpen && activeTab === 'accounts' && !isPopoverInputFocused() && !editingAccId && !(confirmDeleteId && Date.now() - confirmDeleteAt < 3500)) {
         renderPopover();
       }
     }, 3500);
