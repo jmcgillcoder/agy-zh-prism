@@ -4,7 +4,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ==================================================
-echo   agy-zh-prism v0.9.1 一键安装程序
+echo   agy-zh-prism v1.0.0 一键安装程序
 echo ==================================================
 echo.
 
@@ -32,6 +32,8 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+
+node src\cli.mjs inject >nul 2>nul
 
 echo.
 pause

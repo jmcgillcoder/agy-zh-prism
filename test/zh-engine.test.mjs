@@ -62,7 +62,7 @@ test('exact and pattern Chinese translations work and preserve whitespace', () =
 
 test('code paths, URLs, and Chinese strings are skipped safely', () => {
   assert.equal(translateText('https://github.com/RMvdesi/obsidian-prism'), null);
-  assert.equal(translateText('C:\\Users\\machine\\AppData\\Roaming'), null);
+  assert.equal(translateText('C:\\Users\\demo\\AppData\\Roaming'), null);
   assert.equal(translateText('settings.json'), null);
   assert.equal(translateText('已经是中文'), null);
 });
@@ -280,7 +280,7 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
   const sampleMetrics = {
     ok: true,
     updatedAt: Date.now(),
-    cascadeId: '9bca320a-68ae-4d26-9570-1c7e3660b1b7',
+    cascadeId: '11111111-2222-4333-8444-555555555555',
     usage: {
       calls: 2,
       modelDisplayName: 'Gemini Neon (High)',
@@ -412,8 +412,8 @@ test('CDP target filter and client origin guard block built-in browser webviews 
   assert.equal(
     isAntigravityAppTarget({
       type: 'page',
-      title: 'GitHub Project Summary Analysis - 临时目录 - Antigravity',
-      url: 'http://127.0.0.1:42854/c/9bca320a-68ae-4d26-9570-1c7e3660b1b7?project=1',
+      title: 'Sample Workspace - Antigravity',
+      url: 'http://127.0.0.1:42854/c/11111111-2222-4333-8444-555555555555?project=1',
       webSocketDebuggerUrl: 'ws://127.0.0.1:1232/devtools/page/1',
     }),
     true,
@@ -473,8 +473,8 @@ test('telemetry summarizers calculate tok/s, context %, cache hit %, and quota g
   assert.equal(parseDurationSec('6.5s'), 6.5);
   assert.equal(parseDurationSec('450ms'), 0.45);
   assert.equal(
-    extractCascadeIdFromUrl('http://127.0.0.1:34674/c/9bca320a-68ae-4d26-9570-1c7e3660b1b7?project=1'),
-    '9bca320a-68ae-4d26-9570-1c7e3660b1b7',
+    extractCascadeIdFromUrl('http://127.0.0.1:34674/c/11111111-2222-4333-8444-555555555555?project=1'),
+    '11111111-2222-4333-8444-555555555555',
   );
 
   const summary = summarizeGeneratorMetadata([

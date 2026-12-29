@@ -97,7 +97,7 @@ if (isMain) {
       console.log('后续步骤:');
       console.log('  1. 首次安装：请手动彻底退出 Antigravity，再从桌面/开始菜单快捷方式重新打开。');
       console.log('  2. 升级更新：已运行的插件后台会在 2 秒内自动热重启，也可运行 npm run inject 立即刷新。');
-      console.log('  3. 云端看板：点击顶栏额度胶囊 ->「云同步」标签页，填入 Worker 地址与 SYNC_TOKEN 即可。');
+      console.log('  3. 云端看板：点击聊天框底栏的额度监控条 ->「云同步」标签页，填入 Worker 地址与 SYNC_TOKEN 即可。');
     }
   }
 }

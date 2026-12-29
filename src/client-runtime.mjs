@@ -1,7 +1,7 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.9.1';
+export const RUNTIME_VERSION = '1.0.0';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
