@@ -160,6 +160,40 @@ export function computeFamilyUsablePct(group, observedAtIso, nowMs = Date.now())
   return Math.min(...vals);
 }
 
+export function pickBestAccount(accounts, focus = 'all', nowMs = Date.now()) {
+  if (!Array.isArray(accounts) || accounts.length === 0) return null;
+  const famScore = (acc, famId) =>
+    computeFamilyUsablePct(
+      (acc.groups || []).find((g) => g.id === famId),
+      acc.observedAt,
+      nowMs,
+    );
+  const primaryOf = (acc) => {
+    const g = famScore(acc, 'gemini');
+    const c = famScore(acc, 'claude_gpt');
+    if (focus === 'gemini') return g;
+    if (focus === 'claude_gpt') return c;
+    const vals = [g, c].filter((v) => v >= 0);
+    return vals.length ? Math.max(...vals) : -1;
+  };
+  const secondaryOf = (acc) => {
+    const g = famScore(acc, 'gemini');
+    const c = famScore(acc, 'claude_gpt');
+    if (focus === 'gemini') return c;
+    if (focus === 'claude_gpt') return g;
+    const vals = [g, c].filter((v) => v >= 0);
+    return vals.length ? Math.min(...vals) : -1;
+  };
+  const sorted = [...accounts].sort((a, b) => {
+    const d1 = primaryOf(b) - primaryOf(a);
+    if (Math.abs(d1) > 0.05) return d1;
+    const d2 = secondaryOf(b) - secondaryOf(a);
+    if (Math.abs(d2) > 0.05) return d2;
+    return (Date.parse(b.observedAt || '') || 0) - (Date.parse(a.observedAt || '') || 0);
+  });
+  return sorted[0] || null;
+}
+
 export function rankAccounts(accounts, focus = 'all', nowMs = Date.now()) {
   const scoreOf = (acc) => {
     const groups = Array.isArray(acc.groups) ? acc.groups : [];

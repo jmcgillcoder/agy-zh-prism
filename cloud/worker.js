@@ -1,4 +1,4 @@
-// agy-zh-prism Cloud v0.8.0 — 多号额度与 Token 云端看板（单文件 Cloudflare Worker）
+// agy-zh-prism Cloud v0.8.3 — 多号额度与 Token 云端看板（单文件 Cloudflare Worker）
 // 环境变量：SYNC_TOKEN (>=16位) · VIEW_PASSWORD (>=8位) · 可选 ALERT_WEBHOOK_URL · 绑定 DB (D1) 或 LEDGER_KV (KV)
 
 const COOKIE = '__Host-agy_qm';
@@ -466,6 +466,14 @@ h1{margin:0;font-size:17px;font-weight:680;letter-spacing:-.3px}
 .pin-b{font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:6px;background:var(--pin-soft);color:var(--pin);flex-shrink:0}
 .grp-b{font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:6px;background:var(--grp-soft);color:var(--grp);flex-shrink:0}
 .top-b{font-size:10.5px;font-weight:650;padding:1px 6px;border-radius:6px;background:var(--good-soft);color:var(--rec);flex-shrink:0}
+.hb{font-size:10.5px;font-weight:650;padding:2px 7px;border-radius:999px;flex-shrink:0}
+.hb.good{background:var(--good-soft);color:var(--good)}.hb.rec{background:var(--good-soft);color:var(--rec)}.hb.ok{background:var(--acc-soft);color:var(--acc)}.hb.warn{background:var(--pin-soft);color:var(--warn)}.hb.bad{background:rgba(239,68,68,.13);color:var(--bad)}
+.grp-chips{display:flex;flex-wrap:wrap;gap:6px;margin:-6px 0 14px}
+.gchip{padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--mut);font-size:11.5px;cursor:pointer;transition:all .14s ease}
+.gchip:hover{color:var(--ink);border-color:var(--line-strong)}
+.gchip.on{border-color:var(--acc);background:var(--acc-soft);color:var(--acc);font-weight:600}
+.mini.pin-on{color:var(--pin);border-color:rgba(245,158,11,.45);background:var(--pin-soft)}
+.mini.del.arm{color:#fff;background:var(--bad);border-color:var(--bad)}
 .note{margin:8px 0 0;padding:6px 10px;border-radius:8px;background:var(--sub);font-size:11.5px;color:var(--ink-2)}
 .q-stack{display:flex;flex-direction:column;gap:10px;margin-top:12px;flex:1}
 .q-box{padding:11px 12px;border-radius:12px;background:var(--sub);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
@@ -562,6 +570,7 @@ dialog h3{margin:0 0 4px;font-size:15px}
     <option value="email">按邮箱排序</option>
   </select>
 </div>
+<div id="grp-chips" class="grp-chips" hidden></div>
 <div id="grid" class="grid"></div>
 <section id="up" class="up" hidden><div class="up-head"><h2>24 小时内预计恢复</h2><span id="up-cnt" class="badge"></span></div><div id="up-list" class="up-list"></div></section>
 </div>
@@ -601,7 +610,7 @@ dialog h3{margin:0 0 4px;font-size:15px}
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 let accounts=[],alertCfg={enabled:false,url:'',on5h:true,onWeekly:true},focus='all',sortMode=localStorage.getItem('agy_c_sort')||'usable',grpFilter='',searchQ='';
 let hideMail=localStorage.getItem('agy_c_mask')==='1',compact=localStorage.getItem('agy_c_compact')==='1',theme=localStorage.getItem('agy_c_theme')||'auto',updatedAt=null;
-let editAccId=null,histAccId=null,histPoints=[],toastT=null;
+let editAccId=null,histAccId=null,histPoints=[],toastT=null,delArmId=null,delArmAt=0;
 const $=id=>document.getElementById(id);
 const mk=(t,c,txt)=>{const e=document.createElement(t);if(c)e.className=c;if(txt!=null)e.textContent=txt;return e};
 const mask=m=>{const i=m.indexOf('@');return i>0?m.slice(0,Math.min(2,i))+'***@'+m.slice(i+1):m};
@@ -622,16 +631,26 @@ function derive(b,obs,now){
 }
 const usable=(g,obs,now)=>{if(!g)return-1;const v=[derive(g.fiveHour,obs,now).eff,derive(g.weekly,obs,now).eff].filter(x=>typeof x==='number');return v.length?Math.min(...v):-1};
 const score=(a,now)=>{const g=usable((a.groups||[]).find(x=>x.id==='gemini'),a.observedAt,now),c=usable((a.groups||[]).find(x=>x.id==='claude_gpt'),a.observedAt,now);return focus==='gemini'?g:focus==='claude_gpt'?c:Math.max(g,c)};
-const nextResetMs=(a,now)=>{let m=Infinity;for(const g of a.groups||[])for(const wk of['fiveHour','weekly']){const d=derive(g[wk],a.observedAt,now);if(d.state==='active'&&d.ms>now&&d.ms<m)m=d.ms;}return m;};
+const secScore=(a,now)=>{const g=usable((a.groups||[]).find(x=>x.id==='gemini'),a.observedAt,now),c=usable((a.groups||[]).find(x=>x.id==='claude_gpt'),a.observedAt,now);return focus==='gemini'?c:focus==='claude_gpt'?g:Math.min(g,c)};
+const healthOf=(a,now)=>{let rec=false;for(const g of a.groups||[]){if(focus!=='all'&&g.id!==focus)continue;for(const wk of['fiveHour','weekly'])if(derive(g[wk],a.observedAt,now).state==='recovered')rec=true;}const s=score(a,now);if(s<0)return null;if(rec&&s>=80)return{l:'已恢复',c:'rec'};if(s>=80)return{l:'满血',c:'good'};if(s>=40)return{l:'充裕',c:'ok'};if(s>=15)return{l:'偏低',c:'warn'};return{l:s<=.1?'耗尽':'告急',c:'bad'};};
+const nextResetMs=(a,now)=>{let m=Infinity;for(const g of a.groups||[])for(const wk of['fiveHour','weekly']){const d=derive(g[wk],a.observedAt,now);if(d.state==='active'&&d.rec<99.9&&d.ms>now&&d.ms<m)m=d.ms;}return m;};
 async function postJson(path,payload){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(r.status===401){location.replace('/login');return null;}return r.json();}
 async function op(payload){const d=await postJson('/api/op',payload);if(d&&d.ok){accounts=d.accounts;updatedAt=d.updatedAt;render();}}
 
 function syncGroupOptions(){
-  const sel=$('q-group');
+  const sel=$('q-group'),chips=$('grp-chips');
   const gs=[...new Set(accounts.map(a=>a.groupName).filter(Boolean))].sort();
   if(grpFilter&&grpFilter!=='__none'&&!gs.includes(grpFilter))grpFilter='';
   sel.replaceChildren(new Option('全部分组',''),new Option('未分组','__none'),...gs.map(x=>new Option(x,x)));
   sel.value=grpFilter;
+  chips.replaceChildren();
+  if(!gs.length){chips.hidden=true;return;}
+  chips.hidden=false;
+  const addC=(v,l)=>{const b=mk('button','gchip'+(grpFilter===v?' on':''),l);b.onclick=()=>{grpFilter=v;render();};chips.append(b);};
+  addC('','全部 ('+accounts.length+')');
+  for(const g of gs)addC(g,g+' ('+accounts.filter(a=>a.groupName===g).length+')');
+  const un=accounts.filter(a=>!a.groupName).length;
+  if(un)addC('__none','未分组 ('+un+')');
 }
 
 function render(){
@@ -665,7 +684,7 @@ function render(){
   $('k-up').textContent=ups.length+' 项';
   $('k-up-s').textContent=ups.length?'最近：'+ups[0].r:'未来 24h 无待重置项';
 
-  const topBest=[...accounts].sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0)||score(b,now)-score(a,now))[0];
+  const topBest=[...accounts].sort((a,b)=>score(b,now)-score(a,now)||secScore(b,now)-secScore(a,now)||(Date.parse(b.observedAt||'')||0)-(Date.parse(a.observedAt||'')||0))[0];
   const bestEl=$('best');
   if(topBest){
     const g=usable((topBest.groups||[]).find(x=>x.id==='gemini'),topBest.observedAt,now),c=usable((topBest.groups||[]).find(x=>x.id==='claude_gpt'),topBest.observedAt,now);
@@ -698,6 +717,7 @@ function render(){
   if(!list.length)grid.append(mk('div','sub',accounts.length?'没有符合筛选条件的账号。':'暂无账号快照，在电脑端插件「云同步」填入本网址与密钥即可自动同步。'));
   for(const a of list){
     const isTop1=Boolean(topBest&&a.id===topBest.id&&accounts.length>1);
+    const hb=healthOf(a,now);
     if(compact){
       const row=mk('div','c-row');
       const hl=mk('div','head-l');
@@ -707,6 +727,7 @@ function render(){
       if(a.groupName)hl.append(mk('span','grp-b',a.groupName));
       const ml=mk('span','mail',hideMail?mask(a.email):a.email);ml.onclick=()=>copyEmail(a.email);
       hl.append(ml);
+      if(hb)hl.append(mk('span','hb '+hb.c,hb.l));
       if(a.planName)hl.append(mk('span','badge',a.planName));
       const st=mk('div','c-stats');
       for(const[fid,lbl]of[['gemini','G'],['claude_gpt','C']]){
@@ -715,9 +736,10 @@ function render(){
         st.append(mk('span','c-pill',lbl+' 5H '+(f5.eff??'-')+'% / 周 '+(fw.eff??'-')+'%'));
       }
       if(a.tokenStats?.totalTokens)st.append(mk('span','c-pill','Tok '+fmtTok(a.tokenStats.totalTokens)));
+      const bC=mk('button','mini','复制');bC.onclick=()=>copyEmail(a.email);
       const bH=mk('button','mini','趋势');bH.onclick=()=>openHistory(a);
       const bE=mk('button','mini','编辑');bE.onclick=()=>openEdit(a);
-      st.append(bH,bE);row.append(hl,st);grid.append(row);continue;
+      st.append(bC,bH,bE);row.append(hl,st);grid.append(row);continue;
     }
 
     const card=mk('article','card'+(a.pinned?' pin':'')+(isTop1?' top1':''));
@@ -729,7 +751,10 @@ function render(){
     if(a.groupName)hl.append(mk('span','grp-b',a.groupName));
     const ml=mk('div','mail',hideMail?mask(a.email):a.email);ml.title='点击复制邮箱';ml.onclick=()=>copyEmail(a.email);
     hl.append(ml);head.append(hl);
-    if(a.planName)head.append(mk('span','badge',a.planName));
+    const hr=mk('div','acts');
+    if(hb)hr.append(mk('span','hb '+hb.c,hb.l));
+    if(a.planName)hr.append(mk('span','badge',a.planName));
+    head.append(hr);
     card.append(head);
     if(a.note)card.append(mk('div','note','备注：'+a.note));
 
@@ -777,10 +802,13 @@ function render(){
     const meta=mk('div','meta');meta.append(mk('span','',age(a.observedAt)));
     const acts=mk('div','acts');
     const bCp=mk('button','mini','复制');bCp.onclick=()=>copyEmail(a.email);
+    const bPn=mk('button','mini'+(a.pinned?' pin-on':''),a.pinned?'已置顶':'置顶');bPn.onclick=()=>op({op:'pin',id:a.id,value:!a.pinned});
     const bHi=mk('button','mini','趋势');bHi.onclick=()=>openHistory(a);
     const bEd=mk('button','mini','编辑');bEd.onclick=()=>openEdit(a);
-    const bDl=mk('button','mini del','删');bDl.onclick=()=>{if(confirm('确认删除该账号云端记录？'))op({op:'delete',id:a.id});};
-    acts.append(bCp,bHi,bEd,bDl);meta.append(acts);card.append(meta);grid.append(card);
+    const armed=delArmId===a.id&&Date.now()-delArmAt<3500;
+    const bDl=mk('button','mini del'+(armed?' arm':''),armed?'确认删?':'删');
+    bDl.onclick=()=>{if(delArmId===a.id&&Date.now()-delArmAt<3500){delArmId=null;op({op:'delete',id:a.id});toast('已删除账号记录');}else{delArmId=a.id;delArmAt=Date.now();render();}};
+    acts.append(bCp,bPn,bHi,bEd,bDl);meta.append(acts);card.append(meta);grid.append(card);
   }
   const upEl=$('up'),ul=$('up-list');ul.replaceChildren();upEl.hidden=!ups.length;$('up-cnt').textContent=ups.length+' 项';
   for(const u of ups.slice(0,12)){const r=mk('div','up-item');r.append(mk('span','up-l',u.l),mk('span','up-r',u.r));ul.append(r);}
@@ -873,6 +901,7 @@ $('b-mask').onclick=()=>{hideMail=!hideMail;localStorage.setItem('agy_c_mask',hi
 $('b-ref').onclick=load;
 applyTheme();load();
 setInterval(load,60000);
+setInterval(()=>{if(!document.hidden&&!document.querySelector('dialog[open]'))render();},15000);
 setInterval(()=>{if(!document.hidden&&accounts.length)render();},10000);
 </script></body></html>`;
 

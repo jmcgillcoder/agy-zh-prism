@@ -24,6 +24,7 @@ import {
   loadLedger,
   maskEmail,
   migrateV1ToV2,
+  pickBestAccount,
   rankAccounts,
   saveLedger,
   upsertAccountFromSnapshot,
@@ -634,6 +635,9 @@ test('account ledger projects recovery, ranks by min(5h, weekly), and persists o
     const rankedPinned = rankAccounts(reloaded.accounts, 'gemini', tResetPassed);
     assert.equal(rankedPinned[0].email, 'low@example.com');
     assert.equal(rankedPinned[0].note, '主力备用号');
+    // pickBestAccount ignores pin and recommends the account with highest real usable quota
+    const trueBest = pickBestAccount(reloaded.accounts, 'gemini', tResetPassed);
+    assert.equal(trueBest.email, 'recovered@example.com');
 
     applyLedgerOps(reloaded, [
       { op: 'meta', id: lowId, value: { pinned: true, groupName: '主力组', note: '主力备用号2' } },

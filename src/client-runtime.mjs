@@ -1,7 +1,7 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.8.2';
+export const RUNTIME_VERSION = '0.8.3';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
@@ -173,7 +173,12 @@ export function buildClientScript(options = {}) {
   let currentCloudStatus = CFG.initialCloudStatus || { configured: false, url: '', state: 'unconfigured' };
   let activeTab = 'current';
   let ledgerFocus = 'all';
+  let ledgerSort = 'usable';
+  let ledgerGroup = '';
   let ledgerSearch = '';
+  let ledgerCompact = false;
+  let expandedAccId = null;
+  let upcomingOpen = false;
   let editingAccId = null;
   let editDraft = { groupName: '', note: '', pinned: false };
   let confirmDeleteId = null;
@@ -184,8 +189,12 @@ export function buildClientScript(options = {}) {
   let showTokenPlain = false;
   let cloudBusy = false;
   let hideEmails = false;
+  let accTickCounter = 0;
   try {
     hideEmails = win.localStorage?.getItem?.('agy_zh_hide_email_v1') === '1';
+    ledgerCompact = win.localStorage?.getItem?.('agy_zh_acc_compact_v1') === '1';
+    const savedSort = win.localStorage?.getItem?.('agy_zh_acc_sort_v1');
+    if (savedSort === 'usable' || savedSort === 'reset' || savedSort === 'tokens') ledgerSort = savedSort;
   } catch {}
   const pendingLedgerOps = [];
   const pendingCloudActions = [];
@@ -963,23 +972,95 @@ export function buildClientScript(options = {}) {
     return vals.length ? Math.min(...vals) : -1;
   }
 
-  function rankAccountsLocal(list, focus, nowMs) {
-    const score = (acc) => {
-      const gs = Array.isArray(acc.groups) ? acc.groups : [];
-      const gem = familyUsableLocal(gs.find((g) => g.id === 'gemini'), acc.observedAt, nowMs);
-      const cl = familyUsableLocal(gs.find((g) => g.id === 'claude_gpt'), acc.observedAt, nowMs);
-      if (focus === 'gemini') return gem;
-      if (focus === 'claude_gpt') return cl;
-      const v = [gem, cl].filter((x) => x >= 0);
-      return v.length ? Math.max(...v) : -1;
-    };
+  function accountScoreLocal(acc, focus, nowMs) {
+    const gs = Array.isArray(acc.groups) ? acc.groups : [];
+    const gem = familyUsableLocal(gs.find((g) => g.id === 'gemini'), acc.observedAt, nowMs);
+    const cl = familyUsableLocal(gs.find((g) => g.id === 'claude_gpt'), acc.observedAt, nowMs);
+    if (focus === 'gemini') return { primary: gem, secondary: cl, gem, cl };
+    if (focus === 'claude_gpt') return { primary: cl, secondary: gem, gem, cl };
+    const v = [gem, cl].filter((x) => x >= 0);
+    return { primary: v.length ? Math.max(...v) : -1, secondary: v.length ? Math.min(...v) : -1, gem, cl };
+  }
+
+  function nextResetMsLocal(acc, nowMs) {
+    let best = Infinity;
+    for (const g of acc.groups || []) {
+      for (const wk of ['fiveHour', 'weekly']) {
+        const d = deriveBucketLocal(g?.[wk], acc.observedAt, nowMs);
+        if (d.state === 'active' && d.recordedPct < 99.9 && d.resetAtMs && d.resetAtMs > nowMs && d.resetAtMs < best) {
+          best = d.resetAtMs;
+        }
+      }
+    }
+    return best;
+  }
+
+  function accountHealthLocal(acc, focus, nowMs) {
+    let hasRec = false;
+    for (const g of acc.groups || []) {
+      if (focus !== 'all' && g.id !== focus) continue;
+      for (const wk of ['fiveHour', 'weekly']) {
+        if (deriveBucketLocal(g?.[wk], acc.observedAt, nowMs).state === 'recovered') hasRec = true;
+      }
+    }
+    const sc = accountScoreLocal(acc, focus, nowMs).primary;
+    if (sc < 0) return { label: '未知', cls: 'is-mut' };
+    if (hasRec && sc >= 80) return { label: '已恢复', cls: 'is-rec' };
+    if (sc >= 80) return { label: '满血', cls: 'is-good' };
+    if (sc >= 40) return { label: '充裕', cls: 'is-ok' };
+    if (sc >= 15) return { label: '偏低', cls: 'is-warn' };
+    return { label: sc <= 0.1 ? '耗尽' : '告急', cls: 'is-bad' };
+  }
+
+  function pickBestAccountsLocal(list, focus, nowMs) {
+    return [...list].sort((a, b) => {
+      const sa = accountScoreLocal(a, focus, nowMs);
+      const sb = accountScoreLocal(b, focus, nowMs);
+      if (Math.abs(sb.primary - sa.primary) > 0.05) return sb.primary - sa.primary;
+      if (Math.abs(sb.secondary - sa.secondary) > 0.05) return sb.secondary - sa.secondary;
+      return (Date.parse(b.observedAt || '') || 0) - (Date.parse(a.observedAt || '') || 0);
+    });
+  }
+
+  function rankAccountsLocal(list, focus, nowMs, sortBy = 'usable') {
     return [...list].sort((a, b) => {
       const p = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
       if (p !== 0) return p;
-      const s = score(b) - score(a);
-      if (Math.abs(s) > 0.05) return s;
+      if (sortBy === 'reset') {
+        const ra = nextResetMsLocal(a, nowMs), rb = nextResetMsLocal(b, nowMs);
+        if (ra !== rb) return ra - rb;
+      } else if (sortBy === 'tokens') {
+        const dt = (b.tokenStats?.totalTokens || 0) - (a.tokenStats?.totalTokens || 0);
+        if (dt !== 0) return dt;
+      }
+      const sa = accountScoreLocal(a, focus, nowMs);
+      const sb = accountScoreLocal(b, focus, nowMs);
+      if (Math.abs(sb.primary - sa.primary) > 0.05) return sb.primary - sa.primary;
+      if (Math.abs(sb.secondary - sa.secondary) > 0.05) return sb.secondary - sa.secondary;
       return (Date.parse(b.observedAt || '') || 0) - (Date.parse(a.observedAt || '') || 0);
     });
+  }
+
+  function collectUpcomingLocal(list, nowMs) {
+    const out = [];
+    for (const acc of list) {
+      for (const g of acc.groups || []) {
+        for (const [wk, wl] of [['fiveHour', '5H'], ['weekly', '周限']]) {
+          const d = deriveBucketLocal(g?.[wk], acc.observedAt, nowMs);
+          if (d.state === 'active' && d.recordedPct < 99.9 && d.resetAtMs && d.resetAtMs > nowMs && d.resetAtMs <= nowMs + 86400000) {
+            out.push({
+              email: acc.email,
+              groupLabel: g.label,
+              winLabel: wl,
+              recordedPct: d.recordedPct,
+              resetAtMs: d.resetAtMs,
+              resetTime: g[wk].resetTime,
+            });
+          }
+        }
+      }
+    }
+    return out.sort((a, b) => a.resetAtMs - b.resetAtMs);
   }
 
   function queueLedgerOp(op, id, value) {
@@ -1004,7 +1085,7 @@ export function buildClientScript(options = {}) {
   function queueCloudAction(payload) {
     pendingCloudActions.push(payload);
     cloudBusy = true;
-    if (popoverOpen && activeTab === 'cloud') renderPopover();
+    if (popoverOpen && (activeTab === 'cloud' || activeTab === 'accounts')) renderPopover();
   }
 
   function renderAccountsTab(container) {
@@ -1012,76 +1093,181 @@ export function buildClientScript(options = {}) {
     const rawList = Array.isArray(currentLedger?.accounts) ? currentLedger.accounts : [];
     const activeId = currentLedger?.activeAccountId || null;
 
+    if (rawList.length === 0) {
+      container.appendChild(mk('div', 'agy-acc-empty', '暂未记录其他账号，切号使用后自动入库并推算恢复时间。'));
+      return;
+    }
+
+    // 1. Summary KPI strip (Ready pools, Total tokens, 24h upcoming resets)
+    let gemReady = 0, clReady = 0, sumTok = 0, sumCalls = 0;
+    for (let i = 0; i < rawList.length; i += 1) {
+      const a = rawList[i];
+      const sc = accountScoreLocal(a, 'all', nowMs);
+      if (sc.gem >= 80) gemReady += 1;
+      if (sc.cl >= 80) clReady += 1;
+      if (a.tokenStats) {
+        sumTok += Number(a.tokenStats.totalTokens) || 0;
+        sumCalls += Number(a.tokenStats.calls) || 0;
+      }
+    }
+    const upcoming = collectUpcomingLocal(rawList, nowMs);
+
+    const kpiStrip = mk('div', 'agy-acc-kpis');
+    const mkKpi = (lbl, val, sub, onClick) => {
+      const box = mk('div', 'agy-acc-kpi' + (onClick ? ' is-click' : ''));
+      box.appendChild(mk('div', 'agy-ak-k', lbl));
+      box.appendChild(mk('div', 'agy-ak-v', val));
+      if (sub) box.appendChild(mk('div', 'agy-ak-s', sub));
+      if (onClick) box.addEventListener('click', onClick);
+      return box;
+    };
+    kpiStrip.appendChild(mkKpi('满血可用 (>=80%)', 'G ' + gemReady + '/' + rawList.length + ' · C ' + clReady + '/' + rawList.length, '共 ' + rawList.length + ' 个账号'));
+    kpiStrip.appendChild(mkKpi('去重总用量', sumTok > 0 ? fmtTokens(sumTok) : '待记录', sumCalls > 0 ? sumCalls + ' 次调用' : '自动增量汇总'));
+    kpiStrip.appendChild(
+      mkKpi(
+        '24h 恢复 ' + (upcoming.length > 0 ? (upcomingOpen ? '▾' : '▸') : ''),
+        upcoming.length + ' 项',
+        upcoming.length > 0 ? fmtResetClock(upcoming[0].resetTime) + ' 最近' : '暂无待恢复',
+        upcoming.length > 0 ? () => { upcomingOpen = !upcomingOpen; renderPopover(); } : null,
+      ),
+    );
+    container.appendChild(kpiStrip);
+
+    if (upcomingOpen && upcoming.length > 0) {
+      const upBox = mk('div', 'agy-acc-up');
+      for (let i = 0; i < Math.min(6, upcoming.length); i += 1) {
+        const it = upcoming[i];
+        const r = mk('div', 'agy-p-row agy-acc-up-row');
+        const m = hideEmails ? maskEmailLocal(it.email) : it.email;
+        r.appendChild(mk('span', 'agy-acc-up-l', m + ' · ' + it.groupLabel + ' ' + it.winLabel));
+        r.appendChild(mk('span', 'agy-acc-up-r', fmtResetClock(it.resetTime) + ' (' + fmtResetEta(it.resetTime) + ')'));
+        upBox.appendChild(r);
+      }
+      container.appendChild(upBox);
+    }
+
+    // 2. Smart recommendation banner (purely by highest usable quota, never fooled by pinned 0% account)
+    const byUsable = pickBestAccountsLocal(rawList, ledgerFocus, nowMs);
+    const best = byUsable[0];
+    if (best) {
+      const bestSc = accountScoreLocal(best, ledgerFocus, nowMs);
+      const curAcc = activeId ? rawList.find((a) => a.id === activeId) : null;
+      const curSc = curAcc ? accountScoreLocal(curAcc, ledgerFocus, nowMs) : null;
+      const isCurBest = Boolean(activeId && best.id === activeId);
+      const bestName = hideEmails ? maskEmailLocal(best.email) : best.email;
+      const fmtPair = (sc) => {
+        const p = [];
+        if (sc.gem >= 0) p.push('G ' + Math.round(sc.gem) + '%');
+        if (sc.cl >= 0) p.push('C ' + Math.round(sc.cl) + '%');
+        return p.join(' / ');
+      };
+      const bestBox = mk('div', 'agy-acc-best' + (!isCurBest && curSc && curSc.primary < 35 && bestSc.primary >= 60 ? ' is-switch' : ''));
+      if (isCurBest) {
+        bestBox.title = '当前账号已是最优可用，点击复制邮箱';
+        bestBox.appendChild(mk('span', 'agy-best-pill', '当前最优'));
+        bestBox.appendChild(mk('span', 'agy-best-txt', bestName + ' · ' + fmtPair(bestSc)));
+        bestBox.addEventListener('click', () => copyText(best.email));
+      } else {
+        bestBox.title = '点击复制推荐切换账号邮箱';
+        bestBox.appendChild(mk('span', 'agy-best-pill', curSc && curSc.primary < 40 ? '建议切号' : '最优可用'));
+        bestBox.appendChild(mk('span', 'agy-best-txt', bestName + ' · ' + fmtPair(bestSc)));
+        bestBox.appendChild(mk('span', 'agy-best-copy', '复制'));
+        bestBox.addEventListener('click', () => copyText(best.email));
+      }
+      container.appendChild(bestBox);
+    }
+
+    // 3. Focus, sort, view density & privacy toolbar
     const bar = mk('div', 'agy-acc-bar');
     const pills = mk('div', 'agy-acc-pills');
-    for (const [key, lbl] of [['all', '推荐'], ['gemini', 'Gemini'], ['claude_gpt', 'Claude/GPT']]) {
+    for (const [key, lbl] of [['all', '综合'], ['gemini', 'Gemini'], ['claude_gpt', 'Claude']]) {
       const b = mk('button', 'agy-acc-pill' + (ledgerFocus === key ? ' is-on' : ''), lbl);
       b.type = 'button';
       b.addEventListener('click', () => { ledgerFocus = key; renderPopover(); });
       pills.appendChild(b);
     }
-    const maskBtn = mk('button', 'agy-acc-pill' + (hideEmails ? ' is-on' : ''), hideEmails ? '已隐邮' : '隐邮');
+    const tools = mk('div', 'agy-acc-pills');
+    const sortLabels = { usable: '可用↓', reset: '恢复↑', tokens: '用量↓' };
+    const sortOrder = ['usable', 'reset', 'tokens'];
+    const sortBtn = mk('button', 'agy-acc-pill' + (ledgerSort !== 'usable' ? ' is-on' : ''), sortLabels[ledgerSort] || '可用↓');
+    sortBtn.type = 'button';
+    sortBtn.title = '点击切换排序：按可用额度 / 按最快恢复 / 按 Token 用量';
+    sortBtn.addEventListener('click', () => {
+      ledgerSort = sortOrder[(sortOrder.indexOf(ledgerSort) + 1) % sortOrder.length];
+      try { win.localStorage?.setItem?.('agy_zh_acc_sort_v1', ledgerSort); } catch {}
+      renderPopover();
+    });
+    const cmpBtn = mk('button', 'agy-acc-pill' + (ledgerCompact ? ' is-on' : ''), ledgerCompact ? '详情' : '精简');
+    cmpBtn.type = 'button';
+    cmpBtn.title = '切换精简列表 / 完整卡片视图';
+    cmpBtn.addEventListener('click', () => {
+      ledgerCompact = !ledgerCompact;
+      expandedAccId = null;
+      try { win.localStorage?.setItem?.('agy_zh_acc_compact_v1', ledgerCompact ? '1' : '0'); } catch {}
+      renderPopover();
+    });
+    const maskBtn = mk('button', 'agy-acc-pill' + (hideEmails ? ' is-on' : ''), hideEmails ? '已隐' : '隐邮');
     maskBtn.type = 'button';
     maskBtn.addEventListener('click', () => {
       hideEmails = !hideEmails;
       try { win.localStorage?.setItem?.('agy_zh_hide_email_v1', hideEmails ? '1' : '0'); } catch {}
       renderPopover();
     });
+    tools.appendChild(sortBtn);
+    tools.appendChild(cmpBtn);
+    tools.appendChild(maskBtn);
     bar.appendChild(pills);
-    bar.appendChild(maskBtn);
+    bar.appendChild(tools);
     container.appendChild(bar);
+
+    // 4. Group filter chips (auto-shown when groups exist)
+    const allGroups = [...new Set(rawList.map((a) => a.groupName).filter(Boolean))].sort();
+    if (ledgerGroup && ledgerGroup !== '__none' && !allGroups.includes(ledgerGroup)) ledgerGroup = '';
+    if (allGroups.length > 0) {
+      const gBar = mk('div', 'agy-acc-pills agy-grp-bar');
+      const addG = (val, lbl) => {
+        const gb = mk('button', 'agy-acc-pill agy-grp-pill' + (ledgerGroup === val ? ' is-on' : ''), lbl);
+        gb.type = 'button';
+        gb.addEventListener('click', () => { ledgerGroup = val; renderPopover(); });
+        gBar.appendChild(gb);
+      };
+      addG('', '全部');
+      for (let i = 0; i < allGroups.length; i += 1) addG(allGroups[i], allGroups[i]);
+      if (rawList.some((a) => !a.groupName)) addG('__none', '未分组');
+      container.appendChild(gBar);
+    }
 
     if (rawList.length >= 4) {
       const sInput = doc.createElement('input');
       sInput.type = 'search';
-      sInput.className = 'agy-in';
+      sInput.className = 'agy-in agy-in-sm';
       sInput.setAttribute('data-agy-zh-ui', '1');
       sInput.placeholder = '筛选邮箱、分组或备注…';
       sInput.value = ledgerSearch;
       sInput.addEventListener('input', () => {
         ledgerSearch = sInput.value.trim();
-        renderAccountCardsList(listHolder, rawList, activeId, nowMs);
+        renderAccountCardsList(listHolder, rawList, activeId, nowMs, allGroups);
       });
       container.appendChild(sInput);
     }
 
-    if (rawList.length === 0) {
-      container.appendChild(mk('div', 'agy-acc-empty', '暂未记录其他账号，切号使用后自动入库并推算恢复时间。'));
-      return;
-    }
-
-    const sortedAll = rankAccountsLocal(rawList, ledgerFocus, nowMs);
-    const best = sortedAll[0];
-    if (best) {
-      const bGem = familyUsableLocal((best.groups || []).find((g) => g.id === 'gemini'), best.observedAt, nowMs);
-      const bCl = familyUsableLocal((best.groups || []).find((g) => g.id === 'claude_gpt'), best.observedAt, nowMs);
-      const bestName = hideEmails ? maskEmailLocal(best.email) : best.email;
-      const parts = [];
-      if (bGem >= 0) parts.push('Gemini ' + Math.round(bGem) + '%');
-      if (bCl >= 0) parts.push('Claude ' + Math.round(bCl) + '%');
-      const bestBox = mk('div', 'agy-acc-best');
-      bestBox.title = '点击复制最优账号邮箱';
-      bestBox.appendChild(mk('span', 'agy-best-pill', '推荐'));
-      bestBox.appendChild(mk('span', 'agy-best-txt', bestName + (parts.length ? ' · ' + parts.join(' / ') : '')));
-      bestBox.addEventListener('click', () => copyText(best.email));
-      container.appendChild(bestBox);
-    }
-
     const listHolder = mk('div', 'agy-acc-list');
-    renderAccountCardsList(listHolder, rawList, activeId, nowMs);
+    renderAccountCardsList(listHolder, rawList, activeId, nowMs, allGroups);
     container.appendChild(listHolder);
   }
 
-  function renderAccountCardsList(listEl, rawList, activeId, nowMs) {
+  function renderAccountCardsList(listEl, rawList, activeId, nowMs, allGroups = []) {
     clearChildren(listEl);
     let filtered = rawList;
+    if (ledgerGroup === '__none') filtered = filtered.filter((a) => !a.groupName);
+    else if (ledgerGroup) filtered = filtered.filter((a) => a.groupName === ledgerGroup);
     if (ledgerSearch) {
       const q = ledgerSearch.toLowerCase();
-      filtered = rawList.filter((a) =>
+      filtered = filtered.filter((a) =>
         [a.email, a.groupName, a.note, a.planName].filter(Boolean).join(' ').toLowerCase().includes(q),
       );
     }
-    const sorted = rankAccountsLocal(filtered, ledgerFocus, nowMs);
+    const sorted = rankAccountsLocal(filtered, ledgerFocus, nowMs, ledgerSort);
     if (sorted.length === 0) {
       listEl.appendChild(mk('div', 'agy-acc-empty', '没有匹配的账号记录'));
       return;
@@ -1091,7 +1277,10 @@ export function buildClientScript(options = {}) {
       const acc = sorted[i];
       const isCur = Boolean(activeId && acc.id === activeId);
       const isEditing = editingAccId === acc.id;
-      const card = mk('div', 'agy-acc-card' + (isCur ? ' is-cur' : ''));
+      const isExpanded = !ledgerCompact || expandedAccId === acc.id || isEditing;
+      const health = accountHealthLocal(acc, ledgerFocus, nowMs);
+      const sc = accountScoreLocal(acc, ledgerFocus, nowMs);
+      const card = mk('div', 'agy-acc-card' + (isCur ? ' is-cur' : '') + (acc.pinned ? ' is-pin' : '') + (!isExpanded ? ' is-cmp' : ''));
 
       const top = mk('div', 'agy-p-row');
       const left = mk('div', 'agy-acc-id');
@@ -1100,22 +1289,28 @@ export function buildClientScript(options = {}) {
       if (acc.groupName) left.appendChild(mk('span', 'agy-acc-grp-tag', acc.groupName));
       const mailEl = mk('span', 'agy-acc-mail', hideEmails ? maskEmailLocal(acc.email) : acc.email);
       mailEl.title = '点击复制完整邮箱';
-      mailEl.addEventListener('click', () => copyText(acc.email));
+      mailEl.addEventListener('click', (ev) => { ev?.stopPropagation?.(); copyText(acc.email); });
       left.appendChild(mailEl);
-      if (acc.planName) left.appendChild(mk('span', 'agy-p-badge', acc.planName));
+      left.appendChild(mk('span', 'agy-hbadge ' + health.cls, health.label));
 
       const ops = mk('div', 'agy-acc-ops');
-      const copyBtn = mk('button', 'agy-mini-btn', '复制');
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => copyText(acc.email));
+      const pinBtn = mk('button', 'agy-mini-btn' + (acc.pinned ? ' is-pin-on' : ''), acc.pinned ? '取消顶' : '顶');
+      pinBtn.type = 'button';
+      pinBtn.title = acc.pinned ? '取消置顶' : '置顶此账号';
+      pinBtn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
+        queueLedgerOp('pin', acc.id, !acc.pinned);
+      });
 
       const editBtn = mk('button', 'agy-mini-btn' + (isEditing ? ' is-on' : ''), isEditing ? '收起' : '编辑');
       editBtn.type = 'button';
-      editBtn.addEventListener('click', () => {
+      editBtn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
         if (editingAccId === acc.id) {
           editingAccId = null;
         } else {
           editingAccId = acc.id;
+          expandedAccId = acc.id;
           editDraft = { groupName: acc.groupName || '', note: acc.note || '', pinned: Boolean(acc.pinned) };
         }
         renderPopover();
@@ -1124,7 +1319,8 @@ export function buildClientScript(options = {}) {
       const isConfirmDel = confirmDeleteId === acc.id && Date.now() - confirmDeleteAt < 3500;
       const delBtn = mk('button', 'agy-mini-btn agy-mini-del' + (isConfirmDel ? ' is-danger' : ''), isConfirmDel ? '确认?' : '删');
       delBtn.type = 'button';
-      delBtn.addEventListener('click', () => {
+      delBtn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
         if (confirmDeleteId === acc.id && Date.now() - confirmDeleteAt < 3500) {
           confirmDeleteId = null;
           editingAccId = null;
@@ -1137,32 +1333,77 @@ export function buildClientScript(options = {}) {
         }
       });
 
-      ops.appendChild(copyBtn);
+      ops.appendChild(pinBtn);
       ops.appendChild(editBtn);
       ops.appendChild(delBtn);
       top.appendChild(left);
       top.appendChild(ops);
       card.appendChild(top);
 
+      if (!isExpanded) {
+        const cmpRow = mk('div', 'agy-cmp-row');
+        const gPill = mk('span', 'agy-cmp-pill', 'G ' + (sc.gem >= 0 ? Math.round(sc.gem) + '%' : '--'));
+        const cPill = mk('span', 'agy-cmp-pill', 'C ' + (sc.cl >= 0 ? Math.round(sc.cl) + '%' : '--'));
+        cmpRow.appendChild(gPill);
+        cmpRow.appendChild(cPill);
+        if (acc.tokenStats?.totalTokens > 0) {
+          cmpRow.appendChild(mk('span', 'agy-cmp-tok', fmtTokens(acc.tokenStats.totalTokens)));
+        }
+        const nr = nextResetMsLocal(acc, nowMs);
+        if (Number.isFinite(nr)) {
+          cmpRow.appendChild(mk('span', 'agy-cmp-eta', '恢复 ' + fmtResetClock(new Date(nr).toISOString())));
+        }
+        cmpRow.appendChild(mk('span', 'agy-cmp-more', '展开 ▾'));
+        card.appendChild(cmpRow);
+        card.addEventListener('click', () => { expandedAccId = acc.id; renderPopover(); });
+        listEl.appendChild(card);
+        continue;
+      }
+
       if (isEditing) {
         const form = mk('div', 'agy-edit-box');
+        const submitEdit = () => {
+          const payload = { ...editDraft };
+          editingAccId = null;
+          queueLedgerOp('meta', acc.id, payload);
+          showToast('已保存账号标签');
+        };
+        const onEditKey = (ev) => {
+          if (ev?.key === 'Enter') { ev.preventDefault?.(); submitEdit(); }
+          else if (ev?.key === 'Escape') { ev.preventDefault?.(); editingAccId = null; renderPopover(); }
+        };
         const gIn = doc.createElement('input');
         gIn.type = 'text';
         gIn.className = 'agy-in agy-in-sm';
         gIn.setAttribute('data-agy-zh-ui', '1');
-        gIn.placeholder = '分组（如：主力 / 备用）';
+        gIn.placeholder = '分组（如：主力 / 备用，Enter 保存）';
         gIn.maxLength = 30;
         gIn.value = editDraft.groupName;
         gIn.addEventListener('input', () => { editDraft.groupName = gIn.value; });
+        gIn.addEventListener('keydown', onEditKey);
+        form.appendChild(gIn);
+
+        const quickGroups = [...new Set([...allGroups, '主力', '备用'])].slice(0, 5);
+        const qRow = mk('div', 'agy-acc-pills agy-qgrp-row');
+        for (let q = 0; q < quickGroups.length; q += 1) {
+          const gName = quickGroups[q];
+          const qb = mk('button', 'agy-mini-btn', gName);
+          qb.type = 'button';
+          qb.addEventListener('click', () => { editDraft.groupName = gName; gIn.value = gName; });
+          qRow.appendChild(qb);
+        }
+        form.appendChild(qRow);
 
         const nIn = doc.createElement('input');
         nIn.type = 'text';
         nIn.className = 'agy-in agy-in-sm';
         nIn.setAttribute('data-agy-zh-ui', '1');
-        nIn.placeholder = '备注说明（最多 60 字）';
+        nIn.placeholder = '备注说明（最多 60 字，Enter 保存）';
         nIn.maxLength = 60;
         nIn.value = editDraft.note;
         nIn.addEventListener('input', () => { editDraft.note = nIn.value; });
+        nIn.addEventListener('keydown', onEditKey);
+        form.appendChild(nIn);
 
         const fRow = mk('div', 'agy-p-row agy-edit-foot');
         const pLbl = mk('label', 'agy-chk-lbl');
@@ -1180,23 +1421,17 @@ export function buildClientScript(options = {}) {
         cancelB.addEventListener('click', () => { editingAccId = null; renderPopover(); });
         const saveB = mk('button', 'agy-mini-btn agy-mini-pri', '保存');
         saveB.type = 'button';
-        saveB.addEventListener('click', () => {
-          const payload = { ...editDraft };
-          editingAccId = null;
-          queueLedgerOp('meta', acc.id, payload);
-          showToast('已保存账号标签');
-        });
+        saveB.addEventListener('click', submitEdit);
         fBtns.appendChild(cancelB);
         fBtns.appendChild(saveB);
         fRow.appendChild(pLbl);
         fRow.appendChild(fBtns);
 
-        form.appendChild(gIn);
-        form.appendChild(nIn);
         form.appendChild(fRow);
         card.appendChild(form);
       }
 
+      // Vertical stacked Gemini / Claude & GPT with sleek inline progress bars (compact height, easy scan)
       const stack = mk('div', 'agy-acc-stack');
       for (const [famId, dotColor] of [['gemini', '#38bdf8'], ['claude_gpt', '#a855f7']]) {
         const g = (acc.groups || []).find((x) => x.id === famId);
@@ -1213,26 +1448,12 @@ export function buildClientScript(options = {}) {
         if (uVal >= 0) famHead.appendChild(mk('span', 'agy-p-blbl', '可用 ' + Math.round(uVal) + '%'));
         col.appendChild(famHead);
 
-        for (const [wk, wlbl] of [['fiveHour', '5H 限额'], ['weekly', '周限额']]) {
+        for (const [wk, wlbl] of [['fiveHour', '5H'], ['weekly', '周']]) {
           const d = deriveBucketLocal(g[wk], acc.observedAt, nowMs);
           if (d.state === 'missing') continue;
-          const row = mk('div', 'agy-p-row agy-acc-wrow');
-          row.appendChild(mk('span', 'agy-p-blbl', wlbl));
-          let txt = d.effectivePct + '%';
-          let vCls = 'agy-p-val-sm';
-          if (d.state === 'recovered') {
-            txt = '100% · 预计恢复';
-            vCls = 'agy-acc-rec';
-          } else if (d.state === 'full') {
-            txt = '100% · 满额';
-          } else if (d.state === 'active' && d.resetAtMs) {
-            txt = d.recordedPct + '% · ' + fmtResetClock(g[wk].resetTime) + ' (' + fmtResetEta(g[wk].resetTime) + ')';
-          }
-          const valSpan = mk('span', vCls, txt);
-          if (d.state === 'recovered') valSpan.title = '原记录 ' + d.recordedPct + '%，已过预计重置时间';
-          row.appendChild(valSpan);
-          col.appendChild(row);
-          const barEl = mk('div', 'agy-p-bar agy-bar-thin');
+          const iRow = mk('div', 'agy-w-inline');
+          iRow.appendChild(mk('span', 'agy-w-k', wlbl));
+          const barEl = mk('div', 'agy-p-bar agy-w-bar');
           const fill = mk('div', 'agy-p-fill');
           fill.style.width = Math.max(0, Math.min(100, d.effectivePct ?? 0)) + '%';
           fill.style.background =
@@ -1240,22 +1461,47 @@ export function buildClientScript(options = {}) {
               : (d.effectivePct ?? 0) <= 15 ? '#ef4444'
               : (d.effectivePct ?? 0) <= 40 ? '#f59e0b' : '#22c55e';
           barEl.appendChild(fill);
-          col.appendChild(barEl);
+          iRow.appendChild(barEl);
+          let txt = (d.effectivePct ?? 0) + '%';
+          let vCls = 'agy-w-v';
+          if (d.state === 'recovered') {
+            txt = '100% 恢复';
+            vCls = 'agy-w-v agy-acc-rec';
+          } else if (d.state === 'full') {
+            txt = '100% 满额';
+          } else if (d.state === 'active' && d.resetAtMs) {
+            txt = d.recordedPct + '% · ' + fmtResetClock(g[wk].resetTime);
+          }
+          const valSpan = mk('span', vCls, txt);
+          if (d.state === 'recovered') valSpan.title = '原记录 ' + d.recordedPct + '%，已过预计重置时间';
+          else if (d.state === 'active' && d.resetAtMs) valSpan.title = '预计 ' + fmtResetEta(g[wk].resetTime) + '重置';
+          iRow.appendChild(valSpan);
+          col.appendChild(iRow);
         }
         stack.appendChild(col);
       }
       card.appendChild(stack);
 
+      const footLine = mk('div', 'agy-p-row agy-acc-foot');
+      const leftMeta = [];
+      if (acc.planName) leftMeta.push(acc.planName);
+      leftMeta.push(isCur ? '当前在线' : fmtAge(acc.observedAt));
+      if (acc.note) leftMeta.push(acc.note);
+      footLine.appendChild(mk('span', 'agy-acc-meta', leftMeta.join(' · ')));
       if (acc.tokenStats && acc.tokenStats.totalTokens > 0) {
         const ts = acc.tokenStats;
-        const tParts = ['Token ' + fmtTokens(ts.totalTokens), '输出 ' + fmtTokens(ts.outputTokens || 0)];
-        if (ts.avgCacheHitRate != null) tParts.push('缓存 ' + ts.avgCacheHitRate + '%');
-        if (ts.avgTokPerSec != null) tParts.push(ts.avgTokPerSec + ' t/s');
-        card.appendChild(mk('div', 'agy-acc-tok', tParts.join(' · ')));
+        const tStr = fmtTokens(ts.totalTokens) + (ts.avgTokPerSec != null ? ' · ' + ts.avgTokPerSec + ' t/s' : '');
+        const tokSpan = mk('span', 'agy-acc-tok', tStr);
+        tokSpan.title = '请求 ' + (ts.calls || 0) + ' 次 · 输出 ' + fmtTokens(ts.outputTokens || 0) + (ts.avgCacheHitRate != null ? ' · 缓存 ' + ts.avgCacheHitRate + '%' : '');
+        footLine.appendChild(tokSpan);
       }
-
-      const metaLine = [fmtAge(acc.observedAt), acc.note ? '备注：' + acc.note : ''].filter(Boolean).join(' · ');
-      card.appendChild(mk('div', 'agy-acc-meta', metaLine));
+      if (ledgerCompact) {
+        const foldBtn = mk('button', 'agy-mini-btn', '收起 ▴');
+        foldBtn.type = 'button';
+        foldBtn.addEventListener('click', () => { expandedAccId = null; renderPopover(); });
+        footLine.appendChild(foldBtn);
+      }
+      card.appendChild(footLine);
       listEl.appendChild(card);
     }
   }
@@ -1522,11 +1768,20 @@ export function buildClientScript(options = {}) {
     if (activeTab === 'accounts') {
       renderAccountsTab(popoverEl);
       const footAcc = mk('div', 'agy-p-foot');
-      footAcc.appendChild(mk('span', 'agy-p-s', '按瓶颈可用度排序 · 仅新增调用计入 Token'));
+      footAcc.appendChild(mk('span', 'agy-p-s', '点击邮箱即复制 · 仅新增调用计入 Token'));
+      const accActs = mk('div', 'agy-p-acts');
+      if (currentCloudStatus?.configured) {
+        const syncAccBtn = mk('button', 'agy-p-btn', cloudBusy ? '同步中…' : '同步云端');
+        syncAccBtn.type = 'button';
+        syncAccBtn.disabled = cloudBusy;
+        syncAccBtn.addEventListener('click', () => queueCloudAction({ action: 'sync' }));
+        accActs.appendChild(syncAccBtn);
+      }
       const closeBtnAcc = mk('button', 'agy-p-btn', '收起');
       closeBtnAcc.type = 'button';
       closeBtnAcc.addEventListener('click', () => { popoverOpen = false; renderPopover(); });
-      footAcc.appendChild(closeBtnAcc);
+      accActs.appendChild(closeBtnAcc);
+      footAcc.appendChild(accActs);
       popoverEl.appendChild(footAcc);
       return;
     }
@@ -2078,40 +2333,74 @@ export function buildClientScript(options = {}) {
       '.agy-in{width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-sub);color:var(--agy-ink);font:12px/1.3 inherit;outline:none;margin-bottom:7px;}' +
       '.agy-in:focus{border-color:var(--agy-acc);box-shadow:0 0 0 2px rgba(56,189,248,0.18);}' +
       '.agy-in-sm{padding:5px 8px;font-size:11.5px;margin-bottom:5px;}' +
-      '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;}' +
+      '.agy-acc-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:8px;}' +
+      '.agy-acc-kpi{padding:7px 8px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-acc-kpi.is-click{cursor:pointer;}.agy-acc-kpi.is-click:hover{border-color:var(--agy-acc);}' +
+      '.agy-ak-k{font-size:10px;color:var(--agy-mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.agy-ak-v{font-size:12.5px;font-weight:700;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;white-space:nowrap;}' +
+      '.agy-ak-s{font-size:10px;color:var(--agy-mut);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.agy-acc-up{margin-bottom:8px;padding:7px 9px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);display:flex;flex-direction:column;gap:4px;}' +
+      '.agy-acc-up-row{font-size:10.5px;}' +
+      '.agy-acc-up-l{color:var(--agy-ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.agy-acc-up-r{color:var(--agy-acc);font-weight:600;flex-shrink:0;font-variant-numeric:tabular-nums;}' +
+      '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:7px;}' +
+      '.agy-grp-bar{margin-bottom:7px;}' +
+      '.agy-grp-pill{padding:2px 7px;font-size:10.5px;}' +
       '.agy-acc-pills{display:flex;flex-wrap:wrap;gap:4px;}' +
-      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:11px;cursor:pointer;}' +
+      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10.5px;cursor:pointer;}' +
       '.agy-acc-pill.is-on{border-color:var(--agy-acc);background:rgba(56,189,248,0.14);color:var(--agy-acc);font-weight:600;}' +
       '.agy-acc-best{display:flex;align-items:center;gap:7px;padding:7px 9px;border-radius:10px;background:rgba(34,197,94,0.11);border:1px solid rgba(34,197,94,0.28);margin-bottom:8px;cursor:pointer;}' +
+      '.agy-acc-best.is-switch{background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.36);}' +
       '.agy-best-pill{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:#16a34a;color:#fff;flex-shrink:0;}' +
-      '.agy-best-txt{font-size:11px;font-weight:600;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.agy-acc-best.is-switch .agy-best-pill{background:#d97706;}' +
+      '.agy-best-txt{font-size:11px;font-weight:600;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;}' +
+      '.agy-best-copy{font-size:10px;color:var(--agy-mut);flex-shrink:0;}' +
       '.agy-acc-empty{padding:16px 8px;text-align:center;color:var(--agy-mut);font-size:11.5px;}' +
-      '.agy-acc-list{max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:3px;}' +
+      '.agy-acc-list{max-height:370px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:3px;}' +
       '.agy-acc-list::-webkit-scrollbar{width:4px;}.agy-acc-list::-webkit-scrollbar-thumb{background:rgba(148,163,184,0.3);border-radius:999px;}' +
-      '.agy-acc-card{padding:9px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-acc-card{padding:8px 9px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
       '.agy-acc-card.is-cur{border-color:var(--agy-acc);}' +
+      '.agy-acc-card.is-pin{box-shadow:inset 2px 0 0 #d97706;}' +
+      '.agy-acc-card.is-cmp{cursor:pointer;}.agy-acc-card.is-cmp:hover{border-color:var(--agy-acc);}' +
       '.agy-acc-id{display:flex;align-items:center;gap:4px;min-width:0;flex:1;}' +
       '.agy-acc-mail{font-size:11.5px;font-weight:650;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;}' +
       '.agy-acc-mail:hover{color:var(--agy-acc);}' +
       '.agy-acc-pin-tag{font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.18);color:#d97706;flex-shrink:0;}' +
       '.agy-acc-grp-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(139,92,246,0.16);color:#8b5cf6;flex-shrink:0;}' +
+      '.agy-hbadge{font-size:9.5px;font-weight:650;padding:1px 5px;border-radius:999px;flex-shrink:0;}' +
+      '.agy-hbadge.is-good{background:rgba(34,197,94,0.14);color:#16a34a;}' +
+      '.agy-hbadge.is-rec{background:rgba(16,185,129,0.16);color:#059669;}' +
+      '.agy-hbadge.is-ok{background:rgba(56,189,248,0.14);color:var(--agy-acc);}' +
+      '.agy-hbadge.is-warn{background:rgba(245,158,11,0.16);color:#d97706;}' +
+      '.agy-hbadge.is-bad{background:rgba(239,68,68,0.15);color:#ef4444;}' +
+      '.agy-hbadge.is-mut{background:rgba(148,163,184,0.14);color:var(--agy-mut);}' +
       '.agy-acc-ops{display:flex;gap:3px;flex-shrink:0;}' +
-      '.agy-mini-btn{padding:2px 6px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10.5px;cursor:pointer;}' +
+      '.agy-mini-btn{padding:2px 5px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10px;cursor:pointer;}' +
       '.agy-mini-btn:hover,.agy-mini-btn.is-on{color:var(--agy-acc);border-color:var(--agy-acc);}' +
+      '.agy-mini-btn.is-pin-on{color:#d97706;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);}' +
       '.agy-mini-pri{background:var(--agy-acc);border-color:var(--agy-acc);color:#fff;}' +
       '.agy-mini-pri:hover{color:#fff;}' +
       '.agy-mini-del:hover,.agy-mini-del.is-danger{color:#ef4444;border-color:#ef4444;background:rgba(239,68,68,0.12);}' +
-      '.agy-edit-box{margin-top:8px;padding:8px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-cmp-row{display:flex;align-items:center;gap:6px;margin-top:5px;font-size:10.5px;font-variant-numeric:tabular-nums;}' +
+      '.agy-cmp-pill{padding:1px 6px;border-radius:5px;background:var(--agy-sub);border:1px solid var(--agy-line);color:var(--agy-ink2);font-weight:600;}' +
+      '.agy-cmp-tok{color:var(--agy-acc);font-weight:500;}' +
+      '.agy-cmp-eta{color:var(--agy-mut);}' +
+      '.agy-cmp-more{margin-left:auto;color:var(--agy-mut);font-size:10px;}' +
+      '.agy-edit-box{margin-top:7px;padding:7px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-qgrp-row{margin-bottom:5px;}' +
       '.agy-edit-foot{margin-top:4px;}' +
       '.agy-chk-lbl{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--agy-ink2);cursor:pointer;}' +
-      '.agy-acc-stack{display:flex;flex-direction:column;gap:6px;margin-top:7px;}' +
-      '.agy-acc-col{padding:7px 8px;border-radius:8px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
-      '.agy-acc-fam{font-size:11px;font-weight:650;color:var(--agy-ink);}' +
-      '.agy-acc-wrow{margin-top:4px;}' +
-      '.agy-bar-thin{height:4px;margin-top:3px;}' +
-      '.agy-acc-rec{font-size:10.5px;color:#10b981;font-weight:600;}' +
-      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);margin-top:6px;font-variant-numeric:tabular-nums;}' +
-      '.agy-acc-meta{font-size:10.5px;color:var(--agy-mut);margin-top:4px;}' +
+      '.agy-acc-stack{display:flex;flex-direction:column;gap:5px;margin-top:6px;}' +
+      '.agy-acc-col{padding:5px 7px;border-radius:8px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-acc-fam{font-size:10.5px;font-weight:650;color:var(--agy-ink);}' +
+      '.agy-w-inline{display:flex;align-items:center;gap:7px;margin-top:4px;}' +
+      '.agy-w-k{width:18px;font-size:10px;font-weight:600;color:var(--agy-mut);flex-shrink:0;}' +
+      '.agy-w-bar{flex:1;height:4px;margin-top:0;}' +
+      '.agy-w-v{font-size:10.5px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;min-width:86px;text-align:right;}' +
+      '.agy-acc-rec{color:#10b981;font-weight:600;}' +
+      '.agy-acc-foot{margin-top:5px;}' +
+      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);font-variant-numeric:tabular-nums;white-space:nowrap;}' +
+      '.agy-acc-meta{font-size:10.5px;color:var(--agy-mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
       '.agy-cs-box{padding:10px 11px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);margin-bottom:10px;}' +
       '.agy-cs-box.is-ok{border-color:rgba(34,197,94,0.36);}' +
       '.agy-cs-box.is-error{border-color:rgba(239,68,68,0.42);}' +
@@ -2338,6 +2627,10 @@ export function buildClientScript(options = {}) {
     metricsTimer = setInterval(() => {
       positionDock();
       pollSameOriginMetrics(false);
+      accTickCounter += 1;
+      if (accTickCounter % 4 === 0 && popoverOpen && activeTab === 'accounts' && !isPopoverInputFocused() && !editingAccId) {
+        renderPopover();
+      }
     }, 3500);
     codeTimer = setInterval(() => {
       positionDock();
