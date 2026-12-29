@@ -9,7 +9,7 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 export const PLUGIN_DIR_NAME = 'agy-zh-prism';
-const SYNC_FILES = ['package.json', 'plugin.json', 'NOTICE', 'README.md'];
+const SYNC_FILES = ['package.json', 'plugin.json', 'LICENSE', 'NOTICE', 'README.md'];
 const SYNC_DIRS = ['assets', 'src', 'sidecars'];
 
 export function getPluginTargetDir() {
@@ -62,12 +62,42 @@ export function uninstallPlugin({ restoreShortcuts = true } = {}) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
-  const action = process.argv[2] || 'install';
+  const args = process.argv.slice(2);
+  const action = args.find((a) => !a.startsWith('-')) || 'install';
+  const asJson = args.includes('--json');
   if (action === 'uninstall') {
     const res = uninstallPlugin();
-    console.log(JSON.stringify(res, null, 2));
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(res.existed ? `[已卸载] 插件目录已清理: ${res.targetDir}` : `[提示] 未发现已安装目录: ${res.targetDir}`);
+      if (res.shortcutRes && Array.isArray(res.shortcutRes.results)) {
+        for (const item of res.shortcutRes.results) {
+          console.log(`[快捷方式] ${item.changed ? '已还原参数' : '无需还原'}: ${item.path}`);
+        }
+      }
+      console.log('如需立刻清理当前已打开窗口的注入界面，可运行: npm run remove');
+    }
   } else {
     const res = installPlugin();
-    console.log(JSON.stringify(res, null, 2));
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`[安装完成] agy-zh-prism 已同步至: ${res.targetDir}`);
+      if (res.shortcutRes && Array.isArray(res.shortcutRes.results) && res.shortcutRes.results.length > 0) {
+        for (const item of res.shortcutRes.results) {
+          console.log(`[快捷方式] ${item.changed ? '已补齐调试参数' : '已包含调试参数'}: ${item.path}`);
+        }
+      } else if (process.platform === 'win32') {
+        console.log('[提示] 未在桌面或开始菜单找到 Antigravity 快捷方式，请手动为启动快捷方式附加 --remote-debugging-port=0');
+      } else {
+        console.log('[提示] macOS/Linux 请在启动 Antigravity 时附带参数: --remote-debugging-port=0');
+      }
+      console.log('');
+      console.log('后续步骤:');
+      console.log('  1. 首次安装：请手动彻底退出 Antigravity，再从桌面/开始菜单快捷方式重新打开。');
+      console.log('  2. 升级更新：已运行的插件后台会在 2 秒内自动热重启，也可运行 npm run inject 立即刷新。');
+      console.log('  3. 云端看板：点击顶栏额度胶囊 ->「云同步」标签页，填入 Worker 地址与 SYNC_TOKEN 即可。');
+    }
   }
 }

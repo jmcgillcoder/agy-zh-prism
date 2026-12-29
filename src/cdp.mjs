@@ -70,21 +70,28 @@ export function findPortFromRunningProcess() {
 }
 
 export function isAntigravityProcessRunning() {
-  if (process.platform !== 'win32') return null;
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Measure-Object).Count",
+        ],
+        { encoding: 'utf8', timeout: 3000, windowsHide: true },
+      ).trim();
+      return Number.parseInt(out, 10) > 0;
+    } catch {
+      return null;
+    }
+  }
   try {
-    const out = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        "(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Measure-Object).Count",
-      ],
-      { encoding: 'utf8', timeout: 3000, windowsHide: true },
-    ).trim();
-    return Number.parseInt(out, 10) > 0;
+    execFileSync('pgrep', ['-if', 'antigravity'], { encoding: 'utf8', timeout: 2000 });
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 

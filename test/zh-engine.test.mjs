@@ -19,8 +19,10 @@ import {
   collectUpcomingResets,
   computeFamilyUsablePct,
   deriveBucketState,
+  LEDGER_SCHEMA_VERSION,
   loadLedger,
   maskEmail,
+  migrateV1ToV2,
   rankAccounts,
   saveLedger,
   upsertAccountFromSnapshot,
@@ -84,9 +86,12 @@ test('shortcut argument patch and restore are idempotent', () => {
   assert.equal(computeRestoredArgs('--remote-debugging-port=0'), '');
 });
 
-test('client payload compiles cleanly and contains zero innerHTML usage', () => {
+test('client payload compiles cleanly and contains zero innerHTML or native dialog usage', () => {
   const code = buildClientScript();
+  const runtimeSrc = fs.readFileSync(path.resolve('src/client-runtime.mjs'), 'utf8');
   assert.equal(code.includes('innerHTML'), false);
+  assert.equal(/\bwindow\.(prompt|confirm)\s*\(/.test(runtimeSrc), false);
+  assert.equal(/(^|[^.\w])(prompt|confirm)\s*\(/.test(runtimeSrc), false);
   assert.doesNotThrow(() => new Function(code));
 });
 
@@ -290,12 +295,26 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
     },
   };
 
-  const script = buildClientScript({ initialMetrics: sampleMetrics });
+  const script = buildClientScript({
+    initialMetrics: sampleMetrics,
+    initialCloudStatus: { configured: false, url: '', state: 'unconfigured', accountCount: 0 },
+  });
   const res = vm.runInContext(script, sandbox);
 
   assert.equal(res.ok, true);
   assert.equal(res.stats.lastTokPerSec, 115.9);
   assert.equal(res.stats.contextPct, 39.6);
+  assert.equal(sandbox.__AGY_ZH__.getCloudStatus().configured, false);
+  assert.equal(sandbox.__AGY_ZH__.drainCloudActions().length, 0);
+  sandbox.__AGY_ZH__.updateCloudStatus({
+    configured: true,
+    url: 'https://demo.workers.dev',
+    state: 'ok',
+    lastSyncAt: new Date().toISOString(),
+    accountCount: 2,
+  });
+  assert.equal(sandbox.__AGY_ZH__.getCloudStatus().configured, true);
+  assert.equal(sandbox.__AGY_ZH__.getCloudStatus().state, 'ok');
   assert.equal(btnText.nodeValue, '新建会话');
   assert.equal(input.getAttribute('placeholder'), '随便问点什么...');
   assert.equal(codeText.nodeValue, 'Settings');
@@ -550,9 +569,164 @@ test('account ledger projects recovery, ranks by min(5h, weekly), and persists o
     assert.equal(rankedPinned[0].email, 'low@example.com');
     assert.equal(rankedPinned[0].note, '主力备用号');
 
+    applyLedgerOps(reloaded, [
+      { op: 'meta', id: lowId, value: { pinned: true, groupName: '主力组', note: '主力备用号2' } },
+    ]);
+    assert.equal(reloaded.accounts.find((a) => a.id === lowId).groupName, '主力组');
+    assert.equal(reloaded.accounts.find((a) => a.id === lowId).note, '主力备用号2');
+
     applyLedgerOps(reloaded, [{ op: 'delete', id: lowId, value: true }]);
     assert.equal(reloaded.accounts.length, 1);
+    assert.ok(reloaded.deleted[lowId], 'local delete must record a tombstone');
   } finally {
     fs.rmSync(tmpPath, { force: true });
   }
+});
+
+test('account ledger v2 delta watermarks prevent multi-account double counting and migrate v1 cleanly', () => {
+  // 1. v1 -> v2 migration deduplicates shared cascadeIds across accounts
+  const v1 = {
+    version: 1,
+    accounts: [
+      {
+        id: 'aaaa1111bbbb2222',
+        email: 'a1@example.com',
+        observedAt: '2026-12-21T10:00:00.000Z',
+        groups: [],
+        sessionMap: {
+          'shared-1': {
+            calls: 50,
+            inputTokens: 10000,
+            cacheReadTokens: 90000,
+            outputTokens: 5000,
+            thinkingTokens: 1000,
+            speedOutput: 5000,
+            speedSec: 25,
+            updatedAt: '2026-12-21T10:00:00.000Z',
+          },
+          'shared-2': {
+            calls: 15,
+            inputTokens: 3000,
+            cacheReadTokens: 27000,
+            outputTokens: 1500,
+            thinkingTokens: 300,
+            speedOutput: 1500,
+            speedSec: 10,
+            updatedAt: '2026-12-21T10:05:00.000Z',
+          },
+        },
+      },
+      {
+        id: 'cccc3333dddd4444',
+        email: 'a2@example.com',
+        observedAt: '2026-12-21T11:00:00.000Z',
+        groups: [],
+        sessionMap: {
+          // Exact duplicate read-only view of shared-1 -> 0 delta
+          'shared-1': {
+            calls: 50,
+            inputTokens: 10000,
+            cacheReadTokens: 90000,
+            outputTokens: 5000,
+            thinkingTokens: 1000,
+            speedOutput: 5000,
+            speedSec: 25,
+            updatedAt: '2026-12-21T11:00:00.000Z',
+          },
+          // Continued shared-2 with 5 additional calls -> only delta credited to a2
+          'shared-2': {
+            calls: 20,
+            inputTokens: 4000,
+            cacheReadTokens: 36000,
+            outputTokens: 2000,
+            thinkingTokens: 400,
+            speedOutput: 2000,
+            speedSec: 14,
+            updatedAt: '2026-12-21T11:05:00.000Z',
+          },
+        },
+      },
+    ],
+  };
+
+  const migrated = migrateV1ToV2(v1);
+  assert.equal(migrated.version, LEDGER_SCHEMA_VERSION);
+  const m1 = migrated.accounts.find((a) => a.email === 'a1@example.com');
+  const m2 = migrated.accounts.find((a) => a.email === 'a2@example.com');
+  assert.equal(m1.sessionMap, undefined);
+  assert.equal(m1.tokenStats.v, 2);
+  assert.equal(m1.tokenStats.calls, 65);
+  assert.equal(m1.tokenStats.outputTokens, 6500);
+  assert.equal(m2.tokenStats.v, 2);
+  assert.equal(m2.tokenStats.calls, 5);
+  assert.equal(m2.tokenStats.outputTokens, 500);
+  assert.equal(migrated.watermarks['shared-1'].calls, 50);
+  assert.equal(migrated.watermarks['shared-2'].calls, 20);
+
+  // 2. Live delta accounting: viewing existing conversation under another account adds 0 tokens
+  const t0 = Date.parse('2026-12-21T12:00:00.000Z');
+  const live = { version: LEDGER_SCHEMA_VERSION, accounts: [], deleted: {}, watermarks: {} };
+  const sampleGroups = [
+    {
+      id: 'gemini',
+      label: 'Gemini',
+      fiveHour: { remainingPct: 80, resetTime: null },
+      weekly: { remainingPct: 80, resetTime: null },
+    },
+  ];
+  upsertAccountFromSnapshot(live, {
+    updatedAt: t0,
+    cascadeId: 'conv-live',
+    account: { email: 'first@example.com', name: 'First' },
+    usage: {
+      calls: 3,
+      totalInputTokens: 3000,
+      totalCacheReadTokens: 27000,
+      totalOutputTokens: 1000,
+      totalThinkingTokens: 200,
+      totalSpeedOutput: 1000,
+      totalSpeedSec: 5,
+    },
+    quota: { planName: 'Pro', groups: sampleGroups },
+  });
+  // Switch to second account viewing the exact same conv-live (calls still 3)
+  upsertAccountFromSnapshot(live, {
+    updatedAt: t0 + 5000,
+    cascadeId: 'conv-live',
+    account: { email: 'second@example.com', name: 'Second' },
+    usage: {
+      calls: 3,
+      totalInputTokens: 3000,
+      totalCacheReadTokens: 27000,
+      totalOutputTokens: 1000,
+      totalThinkingTokens: 200,
+      totalSpeedOutput: 1000,
+      totalSpeedSec: 5,
+    },
+    quota: { planName: 'Pro', groups: sampleGroups },
+  });
+  assert.equal(live.accounts.find((a) => a.email === 'second@example.com').tokenStats, null);
+
+  // Second account now executes 2 new calls on conv-live -> only delta credited
+  upsertAccountFromSnapshot(live, {
+    updatedAt: t0 + 10000,
+    cascadeId: 'conv-live',
+    account: { email: 'second@example.com', name: 'Second' },
+    usage: {
+      calls: 5,
+      totalInputTokens: 5000,
+      totalCacheReadTokens: 45000,
+      totalOutputTokens: 1800,
+      totalThinkingTokens: 350,
+      totalSpeedOutput: 1800,
+      totalSpeedSec: 9,
+    },
+    quota: { planName: 'Pro', groups: sampleGroups },
+  });
+  const s1 = live.accounts.find((a) => a.email === 'first@example.com').tokenStats;
+  const s2 = live.accounts.find((a) => a.email === 'second@example.com').tokenStats;
+  assert.equal(s1.calls, 3);
+  assert.equal(s1.outputTokens, 1000);
+  assert.equal(s2.calls, 2);
+  assert.equal(s2.outputTokens, 800);
 });

@@ -11,6 +11,7 @@ import worker, {
 } from '../cloud/worker.js';
 import {
   clearCloudConfig,
+  getPublicCloudStatus,
   loadCloudConfig,
   saveCloudConfig,
   syncLedgerWithCloud,
@@ -83,6 +84,7 @@ const SAMPLE_ACCOUNT = {
     },
   ],
   tokenStats: {
+    v: 2,
     sessions: 2,
     calls: 12,
     inputTokens: 20000,
@@ -90,6 +92,8 @@ const SAMPLE_ACCOUNT = {
     outputTokens: 6000,
     thinkingTokens: 2000,
     totalTokens: 206000,
+    speedOutput: 6000,
+    speedSec: 36.276,
     avgCacheHitRate: 90,
     avgTokPerSec: 165.4,
     lastTokPerSec: 180.2,
@@ -114,8 +118,12 @@ test('Cloudflare Worker auth, sync, mobile dashboard, ops, and two-way client sy
     );
     assert.equal(rBadSync.status, 401);
 
-    // 2. Sync via local client adapter
-    const localLedger = { version: 1, accounts: [structuredClone(SAMPLE_ACCOUNT)] };
+    // 2. Sync via local client adapter (use fresh observedAt so 7-day history stays valid on any date)
+    const liveAccount = {
+      ...structuredClone(SAMPLE_ACCOUNT),
+      observedAt: new Date(Date.now() - 1800000).toISOString(),
+    };
+    const localLedger = { version: 2, accounts: [liveAccount], deleted: {} };
     const fetchAdapter = (url, init) => worker.fetch(new Request(url, init), env);
     const syncRes = await syncLedgerWithCloud(localLedger, {
       config: { url: 'https://qm.example.com', token: env.SYNC_TOKEN },
@@ -182,6 +190,18 @@ test('Cloudflare Worker auth, sync, mobile dashboard, ops, and two-way client sy
     assert.equal(histData.ok, true);
     assert.equal(histData.points.length, 1);
     assert.equal(histData.points[0].g5, 55.2);
+
+    // 7. Local deletion tombstone propagates to cloud and does not resurrect account
+    localLedger.accounts = [];
+    localLedger.deleted = { [SAMPLE_ACCOUNT.id]: new Date(Date.now() + 60000).toISOString() };
+    const syncDel = await syncLedgerWithCloud(localLedger, {
+      config: { url: 'https://qm.example.com', token: env.SYNC_TOKEN },
+      fetchImpl: fetchAdapter,
+    });
+    assert.equal(syncDel.ok, true);
+    assert.equal(syncDel.accountCount, 0);
+    assert.equal(localLedger.accounts.length, 0);
+    assert.ok(localLedger.deleted[SAMPLE_ACCOUNT.id]);
   }
 });
 
@@ -239,7 +259,7 @@ test('alert formatters support Bark, Telegram, WeCom, Feishu, and dedup recovery
   assert.equal(h1[SAMPLE_ACCOUNT.id].length, 1);
 });
 
-test('mergeLedgerStates respects deletion timestamps and newer metadata', () => {
+test('mergeLedgerStates respects deletion timestamps, v2 tokenStats supersede, and newer metadata', () => {
   const merged = mergeLedgerStates(
     {
       version: 1,
@@ -254,16 +274,81 @@ test('mergeLedgerStates respects deletion timestamps and newer metadata', () => 
     { ...SAMPLE_ACCOUNT, observedAt: '2026-12-21T17:00:00.000Z' },
   ]);
   assert.equal(readded.accounts.length, 1);
+
+  // v2 deduplicated tokenStats must supersede larger inflated v1 stats on cloud
+  const remoteInflated = {
+    version: 1,
+    accounts: [
+      {
+        ...SAMPLE_ACCOUNT,
+        tokenStats: { ...SAMPLE_ACCOUNT.tokenStats, v: 1, calls: 7000, totalTokens: 2000000000 },
+      },
+    ],
+    deleted: {},
+  };
+  const superseded = mergeLedgerStates(remoteInflated, [SAMPLE_ACCOUNT], {}, 2);
+  assert.equal(superseded.accounts[0].tokenStats.v, 2);
+  assert.equal(superseded.accounts[0].tokenStats.totalTokens, 206000);
+
+  // v2 client with null tokenStats (all v1 tokens belonged to other accounts) clears old v1 stats
+  const cleared = mergeLedgerStates(
+    remoteInflated,
+    [{ ...SAMPLE_ACCOUNT, tokenStats: null }],
+    {},
+    2,
+  );
+  assert.equal(cleared.accounts[0].tokenStats, null);
 });
 
-test('cloud config save, load, and clear work cleanly', () => {
+test('cloud config save, token preservation, public status sanitization, and clear work cleanly', async () => {
   const tmpCfg = path.join(os.tmpdir(), `agy-cloud-cfg-${Date.now()}.json`);
   try {
     saveCloudConfig({ url: 'https://qm.example.com/', token: '0123456789abcdef012345' }, tmpCfg);
     const loaded = loadCloudConfig(tmpCfg);
     assert.equal(loaded.url, 'https://qm.example.com');
+
+    // Updating URL with blank token preserves the previously saved token
+    saveCloudConfig({ url: 'https://qm2.example.com/', token: '' }, tmpCfg);
+    const updated = loadCloudConfig(tmpCfg);
+    assert.equal(updated.url, 'https://qm2.example.com');
+    assert.equal(updated.token, '0123456789abcdef012345');
+
+    // Public status never leaks the raw token
+    const pub = getPublicCloudStatus({ state: 'ok', accountCount: 3 }, tmpCfg);
+    assert.equal(pub.configured, true);
+    assert.equal(pub.url, 'https://qm2.example.com');
+    assert.equal(pub.state, 'ok');
+    assert.equal(pub.accountCount, 3);
+    assert.equal('token' in pub, false);
+    assert.equal(JSON.stringify(pub).includes('0123456789abcdef012345'), false);
+
+    // Local v2 client protects clean stats against an older v1 Worker returning inflated v1 stats
+    const localV2 = { version: 2, accounts: [structuredClone(SAMPLE_ACCOUNT)], deleted: {} };
+    const oldWorkerFetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          accounts: [
+            {
+              ...SAMPLE_ACCOUNT,
+              tokenStats: { calls: 7000, totalTokens: 2000000000 }, // missing v -> v1
+            },
+          ],
+          updatedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const res = await syncLedgerWithCloud(localV2, {
+      config: { url: 'https://qm2.example.com', token: '0123456789abcdef012345' },
+      fetchImpl: oldWorkerFetch,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(localV2.accounts[0].tokenStats.v, 2);
+    assert.equal(localV2.accounts[0].tokenStats.totalTokens, 206000);
+
     assert.equal(clearCloudConfig(tmpCfg), true);
     assert.equal(loadCloudConfig(tmpCfg), null);
+    assert.equal(getPublicCloudStatus({}, tmpCfg).configured, false);
   } finally {
     fs.rmSync(tmpCfg, { force: true });
   }

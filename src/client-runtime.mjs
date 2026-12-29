@@ -1,13 +1,21 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.7.0';
+export const RUNTIME_VERSION = '0.8.0';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
   const showToggle = options.showToggle !== false;
   const initialMetrics = options.initialMetrics || null;
   const initialLedger = options.initialLedger || { activeAccountId: null, accounts: [] };
+  const initialCloudStatus = options.initialCloudStatus || {
+    configured: false,
+    url: '',
+    state: 'unconfigured',
+    lastSyncAt: null,
+    lastError: null,
+    accountCount: 0,
+  };
 
   const themeMeta = Object.values(THEME_PRESETS).map((t) => ({
     id: t.id,
@@ -27,6 +35,7 @@ export function buildClientScript(options = {}) {
     showToggle,
     initialMetrics,
     initialLedger,
+    initialCloudStatus,
     themeMeta,
     accentMeta,
     themeCss: buildOpticalThemeCss(),
@@ -50,9 +59,7 @@ export function buildClientScript(options = {}) {
   if (globalThis[GLOBAL_KEY] && typeof globalThis[GLOBAL_KEY].dispose === 'function') {
     try {
       globalThis[GLOBAL_KEY].dispose();
-    } catch {
-      // Ignore cleanup errors from previous instance
-    }
+    } catch {}
   }
 
   const doc = globalThis.document;
@@ -128,13 +135,9 @@ export function buildClientScript(options = {}) {
     const rawPrefs = win.localStorage?.getItem?.(PREFS_KEY);
     if (rawPrefs) {
       const parsed = JSON.parse(rawPrefs);
-      if (parsed && typeof parsed === 'object') {
-        prefs = { ...prefs, ...parsed };
-      }
+      if (parsed && typeof parsed === 'object') prefs = { ...prefs, ...parsed };
     }
-  } catch {
-    // Ignore storage access restrictions
-  }
+  } catch {}
 
   let isApplying = false;
   let rafId = 0;
@@ -147,6 +150,7 @@ export function buildClientScript(options = {}) {
   let statusDotEl = null;
   let labelEl = null;
   let metricsBtnEl = null;
+  let cloudDotEl = null;
   let ctxTrackFillEl = null;
   let popoverEl = null;
   let toastEl = null;
@@ -156,13 +160,25 @@ export function buildClientScript(options = {}) {
 
   let currentMetrics = CFG.initialMetrics || null;
   let currentLedger = CFG.initialLedger || { activeAccountId: null, accounts: [] };
+  let currentCloudStatus = CFG.initialCloudStatus || { configured: false, url: '', state: 'unconfigured' };
   let activeTab = 'current';
   let ledgerFocus = 'all';
+  let ledgerSearch = '';
+  let editingAccId = null;
+  let editDraft = { groupName: '', note: '', pinned: false };
+  let confirmDeleteId = null;
+  let confirmDeleteAt = 0;
+  let confirmCloudClear = false;
+  let cloudFormUrl = currentCloudStatus?.url || '';
+  let cloudFormToken = '';
+  let showTokenPlain = false;
+  let cloudBusy = false;
   let hideEmails = false;
   try {
     hideEmails = win.localStorage?.getItem?.('agy_zh_hide_email_v1') === '1';
   } catch {}
   const pendingLedgerOps = [];
+  const pendingCloudActions = [];
   let cachedCsrfToken = null;
   let origFetch = null;
   let metricsTimer = null;
@@ -175,6 +191,19 @@ export function buildClientScript(options = {}) {
     try {
       win.localStorage?.setItem?.(PREFS_KEY, JSON.stringify(prefs));
     } catch {}
+  }
+
+  function isPopoverInputFocused() {
+    const active = doc.activeElement;
+    if (!active || !popoverEl) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    let cur = active;
+    while (cur) {
+      if (cur === popoverEl) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   function detectHostDark() {
@@ -211,21 +240,12 @@ export function buildClientScript(options = {}) {
     if (!html) return;
     const effMode = resolveEffectiveMode();
     html.setAttribute('data-agy-eff-mode', effMode);
-    if (prefs.theme && prefs.theme !== 'native') {
-      html.setAttribute('data-agy-theme', prefs.theme);
-    } else {
-      html.removeAttribute('data-agy-theme');
-    }
-    if (prefs.accent && prefs.accent !== 'auto') {
-      html.setAttribute('data-agy-accent', prefs.accent);
-    } else {
-      html.removeAttribute('data-agy-accent');
-    }
-    if (prefs.cleanDiff) {
-      html.setAttribute('data-agy-clean-diff', '1');
-    } else {
-      html.removeAttribute('data-agy-clean-diff');
-    }
+    if (prefs.theme && prefs.theme !== 'native') html.setAttribute('data-agy-theme', prefs.theme);
+    else html.removeAttribute('data-agy-theme');
+    if (prefs.accent && prefs.accent !== 'auto') html.setAttribute('data-agy-accent', prefs.accent);
+    else html.removeAttribute('data-agy-accent');
+    if (prefs.cleanDiff) html.setAttribute('data-agy-clean-diff', '1');
+    else html.removeAttribute('data-agy-clean-diff');
     if (dockEl) dockEl.setAttribute('data-mode', effMode);
     if (popoverEl) popoverEl.setAttribute('data-mode', effMode);
     if (pillEl && sepEl) {
@@ -250,20 +270,20 @@ export function buildClientScript(options = {}) {
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (toastEl) toastEl.className = 'agy-toast';
-    }, 1800);
+    }, 2000);
   }
 
-  function copyEmailToClipboard(email) {
-    if (!email) return;
+  function copyText(text, label) {
+    if (!text) return;
     const nav = win.navigator;
     if (nav?.clipboard?.writeText) {
-      nav.clipboard.writeText(email).then(
-        () => showToast('已复制 ' + email),
+      nav.clipboard.writeText(text).then(
+        () => showToast('已复制 ' + (label || text)),
         () => showToast('复制失败，请手动复制'),
       );
       return;
     }
-    showToast(email);
+    showToast(label || text);
   }
 
   function enhanceCodeBlocks() {
@@ -282,8 +302,7 @@ export function buildClientScript(options = {}) {
     for (let i = 0; i < pres.length; i += 1) {
       const pre = pres[i];
       if (!pre || pre.getAttribute('data-agy-code-init') === '1') continue;
-      const text = String(pre.textContent || '');
-      const lineCount = text.split('\\n').length;
+      const lineCount = String(pre.textContent || '').split('\\n').length;
       if (lineCount < 24) continue;
       pre.setAttribute('data-agy-code-init', '1');
       const bar = mk('div', 'agy-code-bar');
@@ -309,9 +328,7 @@ export function buildClientScript(options = {}) {
   function onComposerKeyInput(ev) {
     if (!prefs.strictFocus) return;
     const t = ev?.target;
-    if (t && t.getAttribute?.('contenteditable') === 'true') {
-      lastComposerTypeAt = Date.now();
-    }
+    if (t && t.getAttribute?.('contenteditable') === 'true') lastComposerTypeAt = Date.now();
   }
 
   function onComposerFocusOut(ev) {
@@ -323,18 +340,29 @@ export function buildClientScript(options = {}) {
     setTimeout(() => {
       if (disposed || !prefs.strictFocus) return;
       if (doc.activeElement === doc.body && t.isConnected !== false) {
-        try {
-          t.focus?.({ preventScroll: true });
-        } catch {}
+        try { t.focus?.({ preventScroll: true }); } catch {}
       }
     }, 0);
   }
 
   function fmtTokens(n) {
     const v = Number(n) || 0;
+    if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\\.00$/, '') + 'B';
     if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\\.00$/, '') + 'M';
     if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\\.0$/, '') + 'k';
     return String(Math.round(v));
+  }
+
+  function fmtResetClock(isoStr) {
+    if (!isoStr) return '';
+    const ms = Date.parse(isoStr);
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    const pad = (x) => String(x).padStart(2, '0');
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return pad(d.getHours()) + ':' + pad(d.getMinutes());
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
   function fmtResetEta(isoStr) {
@@ -346,9 +374,9 @@ export function buildClientScript(options = {}) {
     const d = Math.floor(diffSec / 86400);
     const h = Math.floor((diffSec % 86400) / 3600);
     const m = Math.floor((diffSec % 3600) / 60);
-    if (d > 0) return d + ' 天 ' + h + ' 小时后重置';
-    if (h > 0) return h + ' 小时 ' + m + ' 分后重置';
-    return Math.max(1, m) + ' 分钟后重置';
+    if (d > 0) return d + '天 ' + h + '时后';
+    if (h > 0) return h + '时 ' + m + '分后';
+    return Math.max(1, m) + '分钟后';
   }
 
   function fmtClock(ts) {
@@ -376,87 +404,50 @@ export function buildClientScript(options = {}) {
 
   function summarizeGmLocal(list) {
     if (!Array.isArray(list) || list.length === 0) return null;
-    let calls = 0;
-    let totalInput = 0;
-    let totalCacheRead = 0;
-    let totalOutput = 0;
-    let totalThinking = 0;
-    let totalResponse = 0;
-    let spdOut = 0;
-    let spdSec = 0;
-    let last = null;
-    let lastTimed = null;
+    let calls = 0, totalInput = 0, totalCacheRead = 0, totalOutput = 0, totalThinking = 0, totalResponse = 0, spdOut = 0, spdSec = 0;
+    let last = null, lastTimed = null;
     for (let i = 0; i < list.length; i += 1) {
       const cm = list[i]?.chatModel;
       const u = cm?.usage;
       if (!cm || !u) continue;
       calls += 1;
-      const inp = toPosInt(u.inputTokens);
-      const cr = toPosInt(u.cacheReadTokens);
-      const out = toPosInt(u.outputTokens);
-      const th = toPosInt(u.thinkingOutputTokens);
-      const rp = toPosInt(u.responseOutputTokens);
-      const sSec = parseDurSec(cm.streamingDuration);
-      const tSec = parseDurSec(cm.timeToFirstToken);
-      totalInput += inp;
-      totalCacheRead += cr;
-      totalOutput += out;
-      totalThinking += th;
-      totalResponse += rp;
-      if (out > 0 && sSec > 0.05) {
-        spdOut += out;
-        spdSec += sSec;
-        lastTimed = { out, th, rp, sSec, tSec };
-      }
+      const inp = toPosInt(u.inputTokens), cr = toPosInt(u.cacheReadTokens), out = toPosInt(u.outputTokens);
+      const th = toPosInt(u.thinkingOutputTokens), rp = toPosInt(u.responseOutputTokens);
+      const sSec = parseDurSec(cm.streamingDuration), tSec = parseDurSec(cm.timeToFirstToken);
+      totalInput += inp; totalCacheRead += cr; totalOutput += out; totalThinking += th; totalResponse += rp;
+      if (out > 0 && sSec > 0.05) { spdOut += out; spdSec += sSec; lastTimed = { out, th, rp, sSec, tSec }; }
       const ctxMeta = cm.chatStartMetadata?.contextWindowMetadata;
       last = {
-        modelDisplayName: cm.modelDisplayName || null,
-        responseModel: cm.responseModel || null,
-        modelEnum: cm.model || u.model || null,
-        inp, cr, out, th, rp, sSec, tSec,
-        ctxUsed: toPosInt(ctxMeta?.estimatedTokensUsed),
-        ctxMax: toPosInt(ctxMeta?.maxContextTokens),
+        modelDisplayName: cm.modelDisplayName || null, responseModel: cm.responseModel || null,
+        modelEnum: cm.model || u.model || null, inp, cr, out, th, rp, sSec, tSec,
+        ctxUsed: toPosInt(ctxMeta?.estimatedTokensUsed), ctxMax: toPosInt(ctxMeta?.maxContextTokens),
       };
     }
     if (!last) return null;
     const speedSrc = last.out > 0 && last.sSec > 0.05 ? last : lastTimed;
-    const lastTokPerSec = speedSrc && speedSrc.out > 0 && speedSrc.sSec > 0.05 ? Number((speedSrc.out / speedSrc.sSec).toFixed(1)) : null;
-    const avgTokPerSec = spdOut > 0 && spdSec > 0.05 ? Number((spdOut / spdSec).toFixed(1)) : null;
-    const lastDen = last.inp + last.cr;
-    const avgDen = totalInput + totalCacheRead;
-    const ctxUsed = last.ctxUsed || lastDen;
-    const ctxMax = last.ctxMax || 0;
+    const lastDen = last.inp + last.cr, avgDen = totalInput + totalCacheRead;
+    const ctxUsed = last.ctxUsed || lastDen, ctxMax = last.ctxMax || 0;
     return {
-      calls,
-      modelDisplayName: last.modelDisplayName,
-      responseModel: last.responseModel,
-      modelEnum: last.modelEnum,
-      lastTokPerSec,
-      avgTokPerSec,
+      calls, modelDisplayName: last.modelDisplayName, responseModel: last.responseModel, modelEnum: last.modelEnum,
+      lastTokPerSec: speedSrc && speedSrc.out > 0 && speedSrc.sSec > 0.05 ? Number((speedSrc.out / speedSrc.sSec).toFixed(1)) : null,
+      avgTokPerSec: spdOut > 0 && spdSec > 0.05 ? Number((spdOut / spdSec).toFixed(1)) : null,
       lastTtftSec: speedSrc && speedSrc.tSec > 0 ? Number(speedSrc.tSec.toFixed(2)) : null,
       lastStreamSec: speedSrc && speedSrc.sSec > 0 ? Number(speedSrc.sSec.toFixed(2)) : null,
-      lastOutputTokens: speedSrc?.out || last.out,
-      lastThinkingTokens: speedSrc?.th || last.th,
-      lastResponseTokens: speedSrc?.rp || last.rp,
+      lastOutputTokens: speedSrc?.out || last.out, lastThinkingTokens: speedSrc?.th || last.th, lastResponseTokens: speedSrc?.rp || last.rp,
       lastCacheHitRate: lastDen > 0 ? Number(((last.cr / lastDen) * 100).toFixed(1)) : null,
-      contextUsed: ctxUsed,
-      contextMax: ctxMax,
+      contextUsed: ctxUsed, contextMax: ctxMax,
       contextPct: ctxMax > 0 && ctxUsed > 0 ? Number(Math.min(100, (ctxUsed / ctxMax) * 100).toFixed(1)) : null,
-      totalInputTokens: totalInput,
-      totalCacheReadTokens: totalCacheRead,
-      totalOutputTokens: totalOutput,
-      totalThinkingTokens: totalThinking,
-      totalResponseTokens: totalResponse,
+      totalInputTokens: totalInput, totalCacheReadTokens: totalCacheRead, totalOutputTokens: totalOutput,
+      totalThinkingTokens: totalThinking, totalResponseTokens: totalResponse,
       avgCacheHitRate: avgDen > 0 ? Number(((totalCacheRead / avgDen) * 100).toFixed(1)) : null,
     };
   }
 
   function classifyFamilyLocal(text) {
     const s = String(text || '').toLowerCase();
-    if (/claude|anthropic|sonnet|opus|haiku|gpt|openai|3p/.test(s)) {
-      return { id: 'claude_gpt', label: 'Claude / GPT' };
-    }
-    return { id: 'gemini', label: 'Gemini' };
+    return /claude|anthropic|sonnet|opus|haiku|gpt|openai|3p/.test(s)
+      ? { id: 'claude_gpt', label: 'Claude / GPT' }
+      : { id: 'gemini', label: 'Gemini' };
   }
 
   function normBucketLocal(b) {
@@ -472,7 +463,6 @@ export function buildClientScript(options = {}) {
     const activeFam = classifyFamilyLocal(activeHint);
     const rawGroups = qs?.response?.groups;
     const byId = new Map();
-
     if (Array.isArray(rawGroups) && rawGroups.length > 0) {
       for (let i = 0; i < rawGroups.length; i += 1) {
         const grp = rawGroups[i];
@@ -480,13 +470,9 @@ export function buildClientScript(options = {}) {
         const hint = [grp?.displayName, grp?.description, ...buckets.map((b) => b?.bucketId)].join(' ');
         const fam = classifyFamilyLocal(hint);
         let entry = byId.get(fam.id);
-        if (!entry) {
-          entry = { id: fam.id, label: fam.label, fiveHour: null, weekly: null };
-          byId.set(fam.id, entry);
-        }
+        if (!entry) { entry = { id: fam.id, label: fam.label, fiveHour: null, weekly: null }; byId.set(fam.id, entry); }
         for (let j = 0; j < buckets.length; j += 1) {
-          const b = buckets[j];
-          const norm = normBucketLocal(b);
+          const b = buckets[j], norm = normBucketLocal(b);
           if (!norm) continue;
           const wk = String(b?.window || b?.bucketId || b?.displayName || '').toLowerCase();
           if (wk.includes('week')) entry.weekly = norm;
@@ -496,16 +482,12 @@ export function buildClientScript(options = {}) {
     } else {
       const configs = us?.userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
       for (let i = 0; i < configs.length; i += 1) {
-        const cfg = configs[i];
-        const norm = normBucketLocal(cfg?.quotaInfo);
+        const cfg = configs[i], norm = normBucketLocal(cfg?.quotaInfo);
         if (!norm) continue;
         const fam = classifyFamilyLocal((cfg.label || '') + ' ' + (cfg.modelOrAlias?.model || ''));
-        if (!byId.has(fam.id)) {
-          byId.set(fam.id, { id: fam.id, label: fam.label, fiveHour: norm, weekly: null });
-        }
+        if (!byId.has(fam.id)) byId.set(fam.id, { id: fam.id, label: fam.label, fiveHour: norm, weekly: null });
       }
     }
-
     const groups = ['gemini', 'claude_gpt'].map((id) => byId.get(id)).filter(Boolean);
     const activeQuota = byId.get(activeFam.id) || groups[0] || null;
     return { planName, activeFamily: activeQuota?.id || activeFam.id, activeQuota, groups };
@@ -524,16 +506,11 @@ export function buildClientScript(options = {}) {
     const call = async (method, body) => {
       const r = await origFetch.call(win, '/exa.language_server_pb.LanguageServerService/' + method, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-codeium-csrf-token': cachedCsrfToken,
-        },
+        headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': cachedCsrfToken },
         body: JSON.stringify(body || {}),
       });
-      if (!r.ok) return null;
-      return r.json();
+      return r.ok ? r.json() : null;
     };
-
     try {
       const now = Date.now();
       const needQuota = forceQuota || !lastQuotaSummaryCache || now - lastQuotaFetchAt > 30000;
@@ -545,13 +522,11 @@ export function buildClientScript(options = {}) {
       if (usRes) lastUserStatusCache = usRes;
       if (qsRes) lastQuotaSummaryCache = qsRes;
       if (usRes || qsRes) lastQuotaFetchAt = now;
-
       const usage = summarizeGmLocal(gmRes?.generatorMetadata) || currentMetrics?.usage || null;
       const activeHint = [usage?.modelDisplayName, usage?.responseModel, usage?.modelEnum].filter(Boolean).join(' ');
-      const quota =
-        lastQuotaSummaryCache || lastUserStatusCache
-          ? summarizeQuotaLocal(lastQuotaSummaryCache, lastUserStatusCache, activeHint)
-          : currentMetrics?.quota || null;
+      const quota = lastQuotaSummaryCache || lastUserStatusCache
+        ? summarizeQuotaLocal(lastQuotaSummaryCache, lastUserStatusCache, activeHint)
+        : currentMetrics?.quota || null;
       if (usage || quota) {
         updateMetrics({ ok: true, updatedAt: now, cascadeId: cid, usage, quota });
         return true;
@@ -570,21 +545,14 @@ export function buildClientScript(options = {}) {
           const headers = init?.headers || (typeof input === 'object' ? input?.headers : null);
           let token = null;
           if (headers) {
-            if (typeof headers.get === 'function') {
-              token = headers.get('x-codeium-csrf-token');
-            } else if (Array.isArray(headers)) {
+            if (typeof headers.get === 'function') token = headers.get('x-codeium-csrf-token');
+            else if (Array.isArray(headers)) {
               for (let i = 0; i < headers.length; i += 1) {
-                if (String(headers[i][0] || '').toLowerCase() === 'x-codeium-csrf-token') {
-                  token = headers[i][1];
-                  break;
-                }
+                if (String(headers[i][0] || '').toLowerCase() === 'x-codeium-csrf-token') { token = headers[i][1]; break; }
               }
             } else if (typeof headers === 'object') {
               for (const k of Object.keys(headers)) {
-                if (k.toLowerCase() === 'x-codeium-csrf-token') {
-                  token = headers[k];
-                  break;
-                }
+                if (k.toLowerCase() === 'x-codeium-csrf-token') { token = headers[k]; break; }
               }
             }
           }
@@ -619,10 +587,7 @@ export function buildClientScript(options = {}) {
     const puncMatch = norm.match(TRAILING_PUNC_RE);
     if (puncMatch) {
       const base = puncMatch[1].trim();
-      if (base && base in exactMap) {
-        const punc = puncMatch[2] === ':' ? '：' : puncMatch[2];
-        return cacheSet(norm, exactMap[base] + punc);
-      }
+      if (base && base in exactMap) return cacheSet(norm, exactMap[base] + (puncMatch[2] === ':' ? '：' : puncMatch[2]));
     }
     if (norm.indexOf('+') !== -1) {
       const hm = norm.match(HOTKEY_SUFFIX_RE);
@@ -639,15 +604,9 @@ export function buildClientScript(options = {}) {
         for (let i = 0; i < parts.length; i += 1) {
           const seg = parts[i];
           if (!seg) continue;
-          if (/^[.!?]\\s+$/.test(seg)) {
-            out.push(seg.charAt(0) === '.' ? '。' : seg.trim());
-            continue;
-          }
+          if (/^[.!?]\\s+$/.test(seg)) { out.push(seg.charAt(0) === '.' ? '。' : seg.trim()); continue; }
           const tSeg = seg.trim();
-          const sub =
-            (tSeg in exactMap ? exactMap[tSeg] : null) ||
-            (tSeg + '.' in exactMap ? exactMap[tSeg + '.'] : null) ||
-            applyPatterns(tSeg);
+          const sub = (tSeg in exactMap ? exactMap[tSeg] : null) || (tSeg + '.' in exactMap ? exactMap[tSeg + '.'] : null) || applyPatterns(tSeg);
           if (!sub) return cacheSet(norm, null);
           anyTranslated = true;
           out.push(sub.replace(/[。.]+$/, ''));
@@ -670,24 +629,20 @@ export function buildClientScript(options = {}) {
   }
 
   function isUiSelfOrCodeHost(el) {
-    let cur = el;
-    let depth = 0;
+    let cur = el, depth = 0;
     while (cur && depth < 12) {
       if (cur.nodeType === 1) {
         if (cur.getAttribute?.('data-agy-zh-ui') === '1') return true;
         const cls = typeof cur.className === 'string' ? cur.className : '';
         if (cls && (cls.includes('monaco-editor') || cls.includes('xterm'))) return true;
       }
-      cur = cur.parentNode;
-      depth += 1;
+      cur = cur.parentNode; depth += 1;
     }
     return false;
   }
 
   function isChatProseHost(el) {
-    let cur = el;
-    let sawSelectText = false;
-    let depth = 0;
+    let cur = el, sawSelectText = false, depth = 0;
     while (cur && depth < 10) {
       if (cur.nodeType === 1) {
         const cls = typeof cur.className === 'string' ? cur.className : '';
@@ -696,15 +651,13 @@ export function buildClientScript(options = {}) {
         if (tid === 'worked-for-collapsible' || tid === 'model-selector-trigger') return false;
         if (sawSelectText && (tid === 'agent-response' || tid === 'user-message')) return true;
       }
-      cur = cur.parentNode;
-      depth += 1;
+      cur = cur.parentNode; depth += 1;
     }
     return false;
   }
 
   function isSkippedTextHost(el) {
-    let cur = el;
-    let depth = 0;
+    let cur = el, depth = 0;
     while (cur && depth < 12) {
       if (cur.nodeType === 1) {
         if (SKIP_TAGS.has(cur.tagName)) return true;
@@ -713,8 +666,7 @@ export function buildClientScript(options = {}) {
         const cls = typeof cur.className === 'string' ? cur.className : '';
         if (cls && (cls.includes('monaco-editor') || cls.includes('xterm'))) return true;
       }
-      cur = cur.parentNode;
-      depth += 1;
+      cur = cur.parentNode; depth += 1;
     }
     return isChatProseHost(el);
   }
@@ -735,16 +687,12 @@ export function buildClientScript(options = {}) {
     if (!el || el.nodeType !== 1 || isUiSelfOrCodeHost(el)) return;
     if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return;
     for (let i = 0; i < ATTRS.length; i += 1) {
-      const attr = ATTRS[i];
-      const val = el.getAttribute?.(attr);
+      const attr = ATTRS[i], val = el.getAttribute?.(attr);
       if (!val) continue;
       const translated = translateString(val);
       if (!translated) continue;
       let saved = originalAttrMap.get(el);
-      if (!saved) {
-        saved = Object.create(null);
-        originalAttrMap.set(el, saved);
-      }
+      if (!saved) { saved = Object.create(null); originalAttrMap.set(el, saved); }
       if (!(attr in saved)) saved[attr] = val;
       trackedElements.add(el);
       el.setAttribute(attr, translated);
@@ -753,15 +701,9 @@ export function buildClientScript(options = {}) {
 
   function walkAndTranslate(root) {
     if (!root || !enabled || disposed) return;
-    if (root.nodeType === 3) {
-      processTextNode(root);
-      return;
-    }
+    if (root.nodeType === 3) { processTextNode(root); return; }
     if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return;
-    if (root.nodeType === 1) {
-      processElementAttrs(root);
-      if (isSkippedTextHost(root)) return;
-    }
+    if (root.nodeType === 1) { processElementAttrs(root); if (isSkippedTextHost(root)) return; }
     const stack = [root];
     while (stack.length > 0) {
       const cur = stack.pop();
@@ -770,13 +712,10 @@ export function buildClientScript(options = {}) {
       if (!children) continue;
       for (let i = children.length - 1; i >= 0; i -= 1) {
         const child = children[i];
-        if (child.nodeType === 3) {
-          processTextNode(child);
-        } else if (child.nodeType === 1) {
+        if (child.nodeType === 3) processTextNode(child);
+        else if (child.nodeType === 1) {
           processElementAttrs(child);
-          if (!isSkippedTextHost(child) && (child.childNodes?.length > 0 || child.shadowRoot)) {
-            stack.push(child);
-          }
+          if (!isSkippedTextHost(child) && (child.childNodes?.length > 0 || child.shadowRoot)) stack.push(child);
         }
       }
     }
@@ -785,9 +724,7 @@ export function buildClientScript(options = {}) {
   function restoreAll() {
     isApplying = true;
     try {
-      for (const node of trackedTextNodes) {
-        if (originalTextMap.has(node)) node.nodeValue = originalTextMap.get(node);
-      }
+      for (const node of trackedTextNodes) if (originalTextMap.has(node)) node.nodeValue = originalTextMap.get(node);
       trackedTextNodes.clear();
       for (const el of trackedElements) {
         const saved = originalAttrMap.get(el);
@@ -795,28 +732,19 @@ export function buildClientScript(options = {}) {
         for (const attr of Object.keys(saved)) el.setAttribute?.(attr, saved[attr]);
       }
       trackedElements.clear();
-    } finally {
-      isApplying = false;
-    }
+    } finally { isApplying = false; }
   }
 
   function applyFullPass() {
     if (!enabled || disposed) return;
     isApplying = true;
-    try {
-      walkAndTranslate(doc.body || doc.documentElement);
-    } finally {
-      isApplying = false;
-    }
+    try { walkAndTranslate(doc.body || doc.documentElement); } finally { isApplying = false; }
     syncPill();
   }
 
   function flushPending() {
     rafId = 0;
-    if (!enabled || disposed || pendingNodes.size === 0) {
-      pendingNodes.clear();
-      return;
-    }
+    if (!enabled || disposed || pendingNodes.size === 0) { pendingNodes.clear(); return; }
     isApplying = true;
     try {
       let processed = 0;
@@ -826,33 +754,21 @@ export function buildClientScript(options = {}) {
         processed += 1;
         if (processed >= 250) break;
       }
-    } finally {
-      isApplying = false;
-    }
+    } finally { isApplying = false; }
     syncPill();
     if (pendingNodes.size > 0) scheduleFlush();
   }
 
   function scheduleFlush() {
     if (rafId || disposed) return;
-    if (typeof win.requestAnimationFrame === 'function') {
-      rafId = win.requestAnimationFrame(flushPending);
-    } else {
-      rafId = setTimeout(flushPending, 16);
-    }
+    if (typeof win.requestAnimationFrame === 'function') rafId = win.requestAnimationFrame(flushPending);
+    else rafId = setTimeout(flushPending, 16);
   }
 
   function getActiveCounts() {
-    let textCount = 0;
-    for (const node of trackedTextNodes) {
-      if (node.isConnected === false) trackedTextNodes.delete(node);
-      else textCount += 1;
-    }
-    let attrCount = 0;
-    for (const el of trackedElements) {
-      if (el.isConnected === false) trackedElements.delete(el);
-      else attrCount += 1;
-    }
+    let textCount = 0, attrCount = 0;
+    for (const node of trackedTextNodes) { if (node.isConnected === false) trackedTextNodes.delete(node); else textCount += 1; }
+    for (const el of trackedElements) { if (el.isConnected === false) trackedElements.delete(el); else attrCount += 1; }
     return { textCount, attrCount, total: textCount + attrCount };
   }
 
@@ -873,9 +789,24 @@ export function buildClientScript(options = {}) {
     }
   }
 
+  function syncCloudDot() {
+    if (!cloudDotEl) return;
+    const st = currentCloudStatus?.state || 'unconfigured';
+    if (!currentCloudStatus?.configured) {
+      cloudDotEl.style.display = 'none';
+      return;
+    }
+    cloudDotEl.style.display = 'inline-block';
+    cloudDotEl.style.background = st === 'error' ? '#f59e0b' : st === 'ok' ? '#22c55e' : '#38bdf8';
+    cloudDotEl.title = st === 'error'
+      ? '云端同步异常：' + (currentCloudStatus.lastError || '检查配置')
+      : '云端已连接：' + currentCloudStatus.url;
+  }
+
   function syncMetricsBar() {
     if (!metricsBtnEl) return;
     clearChildren(metricsBtnEl);
+    syncCloudDot();
     const u = currentMetrics?.usage;
     const q = currentMetrics?.quota;
     if (ctxTrackFillEl) {
@@ -884,37 +815,27 @@ export function buildClientScript(options = {}) {
       ctxTrackFillEl.style.background = pct >= 85 ? '#ef4444' : pct >= 60 ? '#f59e0b' : 'var(--agy-acc, #38bdf8)';
     }
     if (!u && !q) {
-      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '用量待同步'));
+      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '监控面板'));
       return;
     }
 
     const segs = [];
-    if (u?.lastTokPerSec !== null && u?.lastTokPerSec !== undefined) {
-      segs.push({ cls: 'agy-m-spd', text: u.lastTokPerSec + ' t/s' });
-    } else if (u?.avgTokPerSec !== null && u?.avgTokPerSec !== undefined) {
-      segs.push({ cls: 'agy-m-spd', text: '均 ' + u.avgTokPerSec + ' t/s' });
-    }
+    if (u?.lastTokPerSec !== null && u?.lastTokPerSec !== undefined) segs.push({ cls: 'agy-m-spd', text: u.lastTokPerSec + ' t/s' });
+    else if (u?.avgTokPerSec !== null && u?.avgTokPerSec !== undefined) segs.push({ cls: 'agy-m-spd', text: '均 ' + u.avgTokPerSec + ' t/s' });
     if (u?.contextPct !== null && u?.contextPct !== undefined) {
       const cCls = u.contextPct >= 85 ? 'agy-m-red' : u.contextPct >= 60 ? 'agy-m-amber' : 'agy-m-ctx';
       segs.push({ cls: cCls, text: '上下文 ' + u.contextPct + '%' });
     }
     if (!prefs.compactDock) {
-      if (u?.lastCacheHitRate !== null && u?.lastCacheHitRate !== undefined) {
-        segs.push({ cls: 'agy-m-cache', text: '缓存 ' + u.lastCacheHitRate + '%', opt: true });
-      }
+      if (u?.lastCacheHitRate !== null && u?.lastCacheHitRate !== undefined) segs.push({ cls: 'agy-m-cache', text: '缓存 ' + u.lastCacheHitRate + '%', opt: true });
       if (q?.activeQuota) {
-        const fh = q.activeQuota.fiveHour;
-        const wk = q.activeQuota.weekly;
-        if (fh && wk) {
-          segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '% / 周 ' + Math.round(wk.remainingPct) + '%', opt: true });
-        } else if (fh) {
-          segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '%', opt: true });
-        }
+        const fh = q.activeQuota.fiveHour, wk = q.activeQuota.weekly;
+        if (fh && wk) segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '% / 周 ' + Math.round(wk.remainingPct) + '%', opt: true });
+        else if (fh) segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '%', opt: true });
       }
     }
-
     if (segs.length === 0) {
-      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '查看监控'));
+      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '监控面板'));
       return;
     }
     for (let i = 0; i < segs.length; i += 1) {
@@ -954,9 +875,7 @@ export function buildClientScript(options = {}) {
     if (Number.isFinite(observedAtMs) && resetAtMs <= observedAtMs) {
       return { state: 'expired_at_capture', effectivePct: recordedPct, recordedPct, resetAtMs };
     }
-    if (resetAtMs <= nowMs) {
-      return { state: 'recovered', effectivePct: 100, recordedPct, resetAtMs };
-    }
+    if (resetAtMs <= nowMs) return { state: 'recovered', effectivePct: 100, recordedPct, resetAtMs };
     return { state: 'active', effectivePct: recordedPct, recordedPct, resetAtMs };
   }
 
@@ -993,12 +912,23 @@ export function buildClientScript(options = {}) {
     const idx = list.findIndex((a) => a.id === id);
     if (idx >= 0) {
       if (op === 'pin') list[idx] = { ...list[idx], pinned: Boolean(value) };
-      else if (op === 'note') list[idx] = { ...list[idx], note: String(value || '').slice(0, 60) };
-      else if (op === 'group') list[idx] = { ...list[idx], groupName: String(value || '').slice(0, 30) };
-      else if (op === 'delete') list.splice(idx, 1);
+      else if (op === 'meta' && value) {
+        list[idx] = {
+          ...list[idx],
+          pinned: Boolean(value.pinned),
+          groupName: String(value.groupName || '').trim().slice(0, 30),
+          note: String(value.note || '').trim().slice(0, 60),
+        };
+      } else if (op === 'delete') list.splice(idx, 1);
       currentLedger = { ...currentLedger, accounts: list };
       if (popoverOpen) renderPopover();
     }
+  }
+
+  function queueCloudAction(payload) {
+    pendingCloudActions.push(payload);
+    cloudBusy = true;
+    if (popoverOpen && activeTab === 'cloud') renderPopover();
   }
 
   function renderAccountsTab(container) {
@@ -1025,13 +955,27 @@ export function buildClientScript(options = {}) {
     bar.appendChild(maskBtn);
     container.appendChild(bar);
 
+    if (rawList.length >= 4) {
+      const sInput = doc.createElement('input');
+      sInput.type = 'search';
+      sInput.className = 'agy-in';
+      sInput.setAttribute('data-agy-zh-ui', '1');
+      sInput.placeholder = '筛选邮箱、分组或备注…';
+      sInput.value = ledgerSearch;
+      sInput.addEventListener('input', () => {
+        ledgerSearch = sInput.value.trim();
+        renderAccountCardsList(listHolder, rawList, activeId, nowMs);
+      });
+      container.appendChild(sInput);
+    }
+
     if (rawList.length === 0) {
       container.appendChild(mk('div', 'agy-acc-empty', '暂未记录其他账号，切号使用后自动入库并推算恢复时间。'));
       return;
     }
 
-    const sorted = rankAccountsLocal(rawList, ledgerFocus, nowMs);
-    const best = sorted[0];
+    const sortedAll = rankAccountsLocal(rawList, ledgerFocus, nowMs);
+    const best = sortedAll[0];
     if (best) {
       const bGem = familyUsableLocal((best.groups || []).find((g) => g.id === 'gemini'), best.observedAt, nowMs);
       const bCl = familyUsableLocal((best.groups || []).find((g) => g.id === 'claude_gpt'), best.observedAt, nowMs);
@@ -1039,16 +983,38 @@ export function buildClientScript(options = {}) {
       const parts = [];
       if (bGem >= 0) parts.push('Gemini ' + Math.round(bGem) + '%');
       if (bCl >= 0) parts.push('Claude ' + Math.round(bCl) + '%');
-      const bestBox = mk('div', 'agy-acc-best', '最优可用：' + bestName + (parts.length ? '（' + parts.join(' · ') + '）' : ''));
-      bestBox.title = '点击复制邮箱';
-      bestBox.addEventListener('click', () => copyEmailToClipboard(best.email));
+      const bestBox = mk('div', 'agy-acc-best');
+      bestBox.title = '点击复制最优账号邮箱';
+      bestBox.appendChild(mk('span', 'agy-best-pill', '推荐'));
+      bestBox.appendChild(mk('span', 'agy-best-txt', bestName + (parts.length ? ' · ' + parts.join(' / ') : '')));
+      bestBox.addEventListener('click', () => copyText(best.email));
       container.appendChild(bestBox);
     }
 
-    const listEl = mk('div', 'agy-acc-list');
+    const listHolder = mk('div', 'agy-acc-list');
+    renderAccountCardsList(listHolder, rawList, activeId, nowMs);
+    container.appendChild(listHolder);
+  }
+
+  function renderAccountCardsList(listEl, rawList, activeId, nowMs) {
+    clearChildren(listEl);
+    let filtered = rawList;
+    if (ledgerSearch) {
+      const q = ledgerSearch.toLowerCase();
+      filtered = rawList.filter((a) =>
+        [a.email, a.groupName, a.note, a.planName].filter(Boolean).join(' ').toLowerCase().includes(q),
+      );
+    }
+    const sorted = rankAccountsLocal(filtered, ledgerFocus, nowMs);
+    if (sorted.length === 0) {
+      listEl.appendChild(mk('div', 'agy-acc-empty', '没有匹配的账号记录'));
+      return;
+    }
+
     for (let i = 0; i < sorted.length; i += 1) {
       const acc = sorted[i];
       const isCur = Boolean(activeId && acc.id === activeId);
+      const isEditing = editingAccId === acc.id;
       const card = mk('div', 'agy-acc-card' + (isCur ? ' is-cur' : ''));
 
       const top = mk('div', 'agy-p-row');
@@ -1058,42 +1024,119 @@ export function buildClientScript(options = {}) {
       if (acc.groupName) left.appendChild(mk('span', 'agy-acc-grp-tag', acc.groupName));
       const mailEl = mk('span', 'agy-acc-mail', hideEmails ? maskEmailLocal(acc.email) : acc.email);
       mailEl.title = '点击复制完整邮箱';
-      mailEl.addEventListener('click', () => copyEmailToClipboard(acc.email));
+      mailEl.addEventListener('click', () => copyText(acc.email));
       left.appendChild(mailEl);
       if (acc.planName) left.appendChild(mk('span', 'agy-p-badge', acc.planName));
 
       const ops = mk('div', 'agy-acc-ops');
       const copyBtn = mk('button', 'agy-mini-btn', '复制');
       copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => copyEmailToClipboard(acc.email));
-      const pinBtn = mk('button', 'agy-mini-btn', acc.pinned ? '取顶' : '顶');
-      pinBtn.type = 'button';
-      pinBtn.addEventListener('click', () => queueLedgerOp('pin', acc.id, !acc.pinned));
-      const noteBtn = mk('button', 'agy-mini-btn', '注');
-      noteBtn.type = 'button';
-      noteBtn.addEventListener('click', () => {
-        if (typeof win.prompt === 'function') {
-          const next = win.prompt('输入该账号备注（留空清除）：', acc.note || '');
-          if (next !== null) queueLedgerOp('note', acc.id, next);
+      copyBtn.addEventListener('click', () => copyText(acc.email));
+
+      const editBtn = mk('button', 'agy-mini-btn' + (isEditing ? ' is-on' : ''), isEditing ? '收起' : '编辑');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', () => {
+        if (editingAccId === acc.id) {
+          editingAccId = null;
+        } else {
+          editingAccId = acc.id;
+          editDraft = { groupName: acc.groupName || '', note: acc.note || '', pinned: Boolean(acc.pinned) };
+        }
+        renderPopover();
+      });
+
+      const isConfirmDel = confirmDeleteId === acc.id && Date.now() - confirmDeleteAt < 3500;
+      const delBtn = mk('button', 'agy-mini-btn agy-mini-del' + (isConfirmDel ? ' is-danger' : ''), isConfirmDel ? '确认?' : '删');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', () => {
+        if (confirmDeleteId === acc.id && Date.now() - confirmDeleteAt < 3500) {
+          confirmDeleteId = null;
+          editingAccId = null;
+          queueLedgerOp('delete', acc.id, true);
+          showToast('已删除账号记录（将同步到云端）');
+        } else {
+          confirmDeleteId = acc.id;
+          confirmDeleteAt = Date.now();
+          renderPopover();
         }
       });
-      const delBtn = mk('button', 'agy-mini-btn agy-mini-del', '删');
-      delBtn.type = 'button';
-      delBtn.addEventListener('click', () => queueLedgerOp('delete', acc.id, true));
+
       ops.appendChild(copyBtn);
-      ops.appendChild(pinBtn);
-      ops.appendChild(noteBtn);
+      ops.appendChild(editBtn);
       ops.appendChild(delBtn);
       top.appendChild(left);
       top.appendChild(ops);
       card.appendChild(top);
 
+      if (isEditing) {
+        const form = mk('div', 'agy-edit-box');
+        const gIn = doc.createElement('input');
+        gIn.type = 'text';
+        gIn.className = 'agy-in agy-in-sm';
+        gIn.setAttribute('data-agy-zh-ui', '1');
+        gIn.placeholder = '分组（如：主力 / 备用）';
+        gIn.maxLength = 30;
+        gIn.value = editDraft.groupName;
+        gIn.addEventListener('input', () => { editDraft.groupName = gIn.value; });
+
+        const nIn = doc.createElement('input');
+        nIn.type = 'text';
+        nIn.className = 'agy-in agy-in-sm';
+        nIn.setAttribute('data-agy-zh-ui', '1');
+        nIn.placeholder = '备注说明（最多 60 字）';
+        nIn.maxLength = 60;
+        nIn.value = editDraft.note;
+        nIn.addEventListener('input', () => { editDraft.note = nIn.value; });
+
+        const fRow = mk('div', 'agy-p-row agy-edit-foot');
+        const pLbl = mk('label', 'agy-chk-lbl');
+        const pChk = doc.createElement('input');
+        pChk.type = 'checkbox';
+        pChk.setAttribute('data-agy-zh-ui', '1');
+        pChk.checked = editDraft.pinned;
+        pChk.addEventListener('change', () => { editDraft.pinned = pChk.checked; });
+        pLbl.appendChild(pChk);
+        pLbl.appendChild(mk('span', '', '置顶此账号'));
+
+        const fBtns = mk('div', 'agy-p-acts');
+        const cancelB = mk('button', 'agy-mini-btn', '取消');
+        cancelB.type = 'button';
+        cancelB.addEventListener('click', () => { editingAccId = null; renderPopover(); });
+        const saveB = mk('button', 'agy-mini-btn agy-mini-pri', '保存');
+        saveB.type = 'button';
+        saveB.addEventListener('click', () => {
+          const payload = { ...editDraft };
+          editingAccId = null;
+          queueLedgerOp('meta', acc.id, payload);
+          showToast('已保存账号标签');
+        });
+        fBtns.appendChild(cancelB);
+        fBtns.appendChild(saveB);
+        fRow.appendChild(pLbl);
+        fRow.appendChild(fBtns);
+
+        form.appendChild(gIn);
+        form.appendChild(nIn);
+        form.appendChild(fRow);
+        card.appendChild(form);
+      }
+
       const stack = mk('div', 'agy-acc-stack');
-      for (const famId of ['gemini', 'claude_gpt']) {
+      for (const [famId, dotColor] of [['gemini', '#38bdf8'], ['claude_gpt', '#a855f7']]) {
         const g = (acc.groups || []).find((x) => x.id === famId);
         if (!g) continue;
         const col = mk('div', 'agy-acc-col');
-        col.appendChild(mk('div', 'agy-acc-fam', g.label));
+        const famHead = mk('div', 'agy-p-row');
+        const famL = mk('div', 'agy-fam-l');
+        const fdot = mk('span', 'agy-fdot');
+        fdot.style.background = dotColor;
+        famL.appendChild(fdot);
+        famL.appendChild(mk('span', 'agy-acc-fam', g.label));
+        const uVal = familyUsableLocal(g, acc.observedAt, nowMs);
+        famHead.appendChild(famL);
+        if (uVal >= 0) famHead.appendChild(mk('span', 'agy-p-blbl', '可用 ' + Math.round(uVal) + '%'));
+        col.appendChild(famHead);
+
         for (const [wk, wlbl] of [['fiveHour', '5H 限额'], ['weekly', '周限额']]) {
           const d = deriveBucketLocal(g[wk], acc.observedAt, nowMs);
           if (d.state === 'missing') continue;
@@ -1107,7 +1150,7 @@ export function buildClientScript(options = {}) {
           } else if (d.state === 'full') {
             txt = '100% · 满额';
           } else if (d.state === 'active' && d.resetAtMs) {
-            txt = d.recordedPct + '% · ' + fmtResetEta(g[wk].resetTime).replace(/后重置$/, '后');
+            txt = d.recordedPct + '% · ' + fmtResetClock(g[wk].resetTime) + ' (' + fmtResetEta(g[wk].resetTime) + ')';
           }
           const valSpan = mk('span', vCls, txt);
           if (d.state === 'recovered') valSpan.title = '原记录 ' + d.recordedPct + '%，已过预计重置时间';
@@ -1139,12 +1182,148 @@ export function buildClientScript(options = {}) {
       card.appendChild(mk('div', 'agy-acc-meta', metaLine));
       listEl.appendChild(card);
     }
-    container.appendChild(listEl);
+  }
+
+  function renderCloudTab(container) {
+    const cs = currentCloudStatus || {};
+    const st = cloudBusy ? 'syncing' : cs.state || (cs.configured ? 'idle' : 'unconfigured');
+
+    const statusBox = mk('div', 'agy-cs-box is-' + st);
+    const stRow = mk('div', 'agy-p-row');
+    const stL = mk('div', 'agy-fam-l');
+    const dot = mk('span', 'agy-fdot');
+    dot.style.background = st === 'ok' ? '#22c55e' : st === 'error' ? '#ef4444' : st === 'syncing' ? '#38bdf8' : '#94a3b8';
+    const stText =
+      st === 'syncing' ? '正在同步云端…'
+        : st === 'ok' ? '已连接云端看板'
+        : st === 'error' ? '同步失败'
+        : cs.configured ? '已配置，等待同步' : '未配置（当前为纯本地模式）';
+    stL.appendChild(dot);
+    stL.appendChild(mk('span', 'agy-cs-title', stText));
+    stRow.appendChild(stL);
+    if (cs.configured && cs.accountCount > 0) {
+      stRow.appendChild(mk('span', 'agy-p-badge', cs.accountCount + ' 个账号'));
+    }
+    statusBox.appendChild(stRow);
+
+    if (st === 'error' && cs.lastError) {
+      statusBox.appendChild(mk('div', 'agy-cs-err', '错误：' + cs.lastError));
+    } else if (cs.lastSyncAt) {
+      statusBox.appendChild(mk('div', 'agy-cs-sub', '最近同步：' + fmtClock(cs.lastSyncAt) + ' · ' + (cs.url || '')));
+    } else if (cs.configured && cs.url) {
+      statusBox.appendChild(mk('div', 'agy-cs-sub', '目标地址：' + cs.url));
+    } else {
+      statusBox.appendChild(mk('div', 'agy-cs-sub', '配置自建 Cloudflare Worker 后，电脑关机也能用手机查额度与恢复提醒。'));
+    }
+    container.appendChild(statusBox);
+
+    const fUrl = mk('div', 'agy-field');
+    fUrl.appendChild(mk('div', 'agy-field-lbl', 'Cloudflare Worker 地址 (URL)'));
+    const uIn = doc.createElement('input');
+    uIn.type = 'url';
+    uIn.className = 'agy-in';
+    uIn.setAttribute('data-agy-zh-ui', '1');
+    uIn.placeholder = 'https://your-worker.workers.dev';
+    uIn.value = cloudFormUrl || cs.url || '';
+    uIn.addEventListener('input', () => { cloudFormUrl = uIn.value; });
+    fUrl.appendChild(uIn);
+    container.appendChild(fUrl);
+
+    const fTok = mk('div', 'agy-field');
+    const tokHead = mk('div', 'agy-p-row');
+    tokHead.appendChild(mk('div', 'agy-field-lbl', '同步密钥 (SYNC_TOKEN)'));
+    const eyeBtn = mk('button', 'agy-mini-btn', showTokenPlain ? '隐藏' : '显示');
+    eyeBtn.type = 'button';
+    eyeBtn.addEventListener('click', () => { showTokenPlain = !showTokenPlain; renderPopover(); });
+    tokHead.appendChild(eyeBtn);
+    fTok.appendChild(tokHead);
+
+    const tIn = doc.createElement('input');
+    tIn.type = showTokenPlain ? 'text' : 'password';
+    tIn.className = 'agy-in';
+    tIn.setAttribute('data-agy-zh-ui', '1');
+    tIn.placeholder = cs.configured ? '已安全保存本机（留空保持不变，填新值则覆盖）' : '输入 >=16 位 SYNC_TOKEN';
+    tIn.value = cloudFormToken;
+    tIn.addEventListener('input', () => { cloudFormToken = tIn.value; });
+    fTok.appendChild(tIn);
+    container.appendChild(fTok);
+
+    const actBar = mk('div', 'agy-cs-acts');
+    const saveBtn = mk('button', 'agy-p-btn agy-p-btn-pri', cloudBusy ? '同步中…' : '保存并同步');
+    saveBtn.type = 'button';
+    saveBtn.disabled = cloudBusy;
+    saveBtn.addEventListener('click', () => {
+      const nextUrl = String(cloudFormUrl || cs.url || '').trim().replace(/\\/+$/, '');
+      const nextTok = String(cloudFormToken || '').trim();
+      if (!/^https?:\\/\\/.+/.test(nextUrl)) {
+        showToast('请输入以 https:// 开头的云端地址');
+        return;
+      }
+      if (!cs.configured && nextTok.length < 16) {
+        showToast('首次配置请输入至少 16 位 SYNC_TOKEN');
+        return;
+      }
+      if (nextTok && nextTok.length < 16) {
+        showToast('SYNC_TOKEN 长度至少 16 位');
+        return;
+      }
+      cloudFormUrl = nextUrl;
+      cloudFormToken = '';
+      confirmCloudClear = false;
+      queueCloudAction({ action: 'save', url: nextUrl, token: nextTok });
+      showToast('已提交配置，正在连接云端…');
+    });
+    actBar.appendChild(saveBtn);
+
+    if (cs.configured) {
+      const syncNowBtn = mk('button', 'agy-p-btn', '立即同步');
+      syncNowBtn.type = 'button';
+      syncNowBtn.disabled = cloudBusy;
+      syncNowBtn.addEventListener('click', () => {
+        queueCloudAction({ action: 'sync' });
+        showToast('正在手动同步…');
+      });
+      actBar.appendChild(syncNowBtn);
+
+      const openBtn = mk('button', 'agy-p-btn', '打开看板');
+      openBtn.type = 'button';
+      openBtn.addEventListener('click', () => {
+        if (cs.url) {
+          copyText(cs.url, '看板地址');
+          try { win.open?.(cs.url, '_blank', 'noopener'); } catch {}
+        }
+      });
+      actBar.appendChild(openBtn);
+
+      const clrBtn = mk('button', 'agy-p-btn agy-btn-danger', confirmCloudClear ? '确认断开?' : '断开');
+      clrBtn.type = 'button';
+      clrBtn.addEventListener('click', () => {
+        if (confirmCloudClear) {
+          confirmCloudClear = false;
+          cloudFormUrl = '';
+          cloudFormToken = '';
+          queueCloudAction({ action: 'clear' });
+          showToast('已断开云端，切换为纯本地模式');
+        } else {
+          confirmCloudClear = true;
+          renderPopover();
+        }
+      });
+      actBar.appendChild(clrBtn);
+    }
+    container.appendChild(actBar);
+
+    const guide = mk('div', 'agy-cs-guide');
+    guide.appendChild(mk('div', 'agy-p-k', '3 步免费自建手机看板（Cloudflare Workers）'));
+    guide.appendChild(mk('div', 'agy-cs-step', '1. 新建 Worker 并粘贴项目内 cloud/worker.js'));
+    guide.appendChild(mk('div', 'agy-cs-step', '2. 绑定 D1 (DB) 或 KV (LEDGER_KV)，配置 SYNC_TOKEN 与 VIEW_PASSWORD'));
+    guide.appendChild(mk('div', 'agy-cs-step', '3. 把 Worker 网址与 SYNC_TOKEN 填到上方点「保存并同步」即可'));
+    container.appendChild(guide);
   }
 
   function renderAppearanceTab(container) {
     const tSec = mk('div', 'agy-set-sec');
-    tSec.appendChild(mk('div', 'agy-p-k', '界面主题（无损覆盖，随时切回原生）'));
+    tSec.appendChild(mk('div', 'agy-p-k', '光学主题（无损覆盖宿主变量，随时还原原生）'));
     const tGrid = mk('div', 'agy-theme-grid');
     for (let i = 0; i < CFG.themeMeta.length; i += 1) {
       const tm = CFG.themeMeta[i];
@@ -1205,30 +1384,11 @@ export function buildClientScript(options = {}) {
       fSec.appendChild(row);
     };
 
-    addSwitch('界面中文汉化', '官方支持中文后可一键关闭（0 开销）', enabled, (v) => {
-      setEnabled(v);
-      renderPopover();
-    });
-    addSwitch('精简顶栏胶囊', '顶栏仅保留速度与上下文，点击展开详情', prefs.compactDock, (v) => {
-      prefs.compactDock = v;
-      savePrefs();
-      applyThemePrefs();
-      positionDockInTopbar();
-    });
-    addSwitch('清爽行内 Diff', '翡翠/玫瑰柔和底色与 2.5px 左轨标识', prefs.cleanDiff, (v) => {
-      prefs.cleanDiff = v;
-      savePrefs();
-      applyThemePrefs();
-    });
-    addSwitch('长代码块吸顶与折叠', '>=24 行代码块自动加吸顶收起栏', prefs.codeCollapse, (v) => {
-      prefs.codeCollapse = v;
-      savePrefs();
-      applyThemePrefs();
-    });
-    addSwitch('防流式抢输入框焦点', '打字期间防止后台流式刷新偷走焦点', prefs.strictFocus, (v) => {
-      prefs.strictFocus = v;
-      savePrefs();
-    });
+    addSwitch('界面中文汉化', '官方支持中文后可关闭，关闭后零监听开销', enabled, (v) => { setEnabled(v); renderPopover(); });
+    addSwitch('精简顶栏胶囊', '顶栏仅保留速度与上下文，点击展开详情', prefs.compactDock, (v) => { prefs.compactDock = v; savePrefs(); applyThemePrefs(); positionDockInTopbar(); });
+    addSwitch('清爽行内 Diff', '翡翠/玫瑰柔和底色与 2.5px 左轨标识', prefs.cleanDiff, (v) => { prefs.cleanDiff = v; savePrefs(); applyThemePrefs(); });
+    addSwitch('长代码块吸顶与折叠', '>=24 行代码块自动加吸顶收起栏', prefs.codeCollapse, (v) => { prefs.codeCollapse = v; savePrefs(); applyThemePrefs(); });
+    addSwitch('防流式抢输入框焦点', '打字期间防止流式刷新偷走光标焦点', prefs.strictFocus, (v) => { prefs.strictFocus = v; savePrefs(); });
     container.appendChild(fSec);
   }
 
@@ -1244,13 +1404,19 @@ export function buildClientScript(options = {}) {
 
     const tabs = mk('div', 'agy-p-tabs');
     for (const [key, lbl] of [
-      ['current', '当前监控'],
+      ['current', '监控'],
       ['accounts', '多号 (' + accCount + ')'],
-      ['appearance', '外观设置'],
+      ['cloud', '云同步'],
+      ['appearance', '外观'],
     ]) {
       const tBtn = mk('button', 'agy-p-tab' + (activeTab === key ? ' is-on' : ''), lbl);
       tBtn.type = 'button';
-      tBtn.addEventListener('click', () => { activeTab = key; renderPopover(); });
+      tBtn.addEventListener('click', () => {
+        activeTab = key;
+        confirmCloudClear = false;
+        confirmDeleteId = null;
+        renderPopover();
+      });
       tabs.appendChild(tBtn);
     }
     popoverEl.appendChild(tabs);
@@ -1258,12 +1424,24 @@ export function buildClientScript(options = {}) {
     if (activeTab === 'accounts') {
       renderAccountsTab(popoverEl);
       const footAcc = mk('div', 'agy-p-foot');
-      footAcc.appendChild(mk('span', 'agy-p-s', '点击邮箱即复制 · 过重置自动标预计恢复'));
+      footAcc.appendChild(mk('span', 'agy-p-s', '按瓶颈可用度排序 · 仅新增调用计入 Token'));
       const closeBtnAcc = mk('button', 'agy-p-btn', '收起');
       closeBtnAcc.type = 'button';
       closeBtnAcc.addEventListener('click', () => { popoverOpen = false; renderPopover(); });
       footAcc.appendChild(closeBtnAcc);
       popoverEl.appendChild(footAcc);
+      return;
+    }
+
+    if (activeTab === 'cloud') {
+      renderCloudTab(popoverEl);
+      const footC = mk('div', 'agy-p-foot');
+      footC.appendChild(mk('span', 'agy-p-s', '密钥仅存本机 0600 文件，绝不上传第三方'));
+      const closeBtnC = mk('button', 'agy-p-btn', '收起');
+      closeBtnC.type = 'button';
+      closeBtnC.addEventListener('click', () => { popoverOpen = false; renderPopover(); });
+      footC.appendChild(closeBtnC);
+      popoverEl.appendChild(footC);
       return;
     }
 
@@ -1318,8 +1496,8 @@ export function buildClientScript(options = {}) {
       popoverEl.appendChild(ctxBox);
     }
 
-    const totBox = mk('div', 'agy-p-sec agy-p-totals');
-    totBox.appendChild(mk('div', 'agy-p-k', '本会话累计（' + (u.calls || 0) + ' 次请求）'));
+    const totBox = mk('div', 'agy-p-sec');
+    totBox.appendChild(mk('div', 'agy-p-k', '当前会话累计（' + (u.calls || 0) + ' 次请求）'));
     totBox.appendChild(
       mk('div', 'agy-p-tot-line', '非缓存输入 ' + fmtTokens(u.totalInputTokens || 0) + ' · 缓存读 ' + fmtTokens(u.totalCacheReadTokens || 0) + ' · 输出 ' + fmtTokens(u.totalOutputTokens || 0) + '（思考 ' + fmtTokens(u.totalThinkingTokens || 0) + '）'),
     );
@@ -1327,13 +1505,13 @@ export function buildClientScript(options = {}) {
 
     if (Array.isArray(q.groups) && q.groups.length > 0) {
       const qBox = mk('div', 'agy-p-sec');
-      qBox.appendChild(mk('div', 'agy-p-k', '模型配额余量（5H / 周限）'));
+      qBox.appendChild(mk('div', 'agy-p-k', '当前账号配额余量（5H / 周限）'));
       const renderBucketLine = (containerEl, winLabel, bucket) => {
         if (!bucket) return;
         const bWrap = mk('div', 'agy-p-bwrap');
         const top = mk('div', 'agy-p-row');
         top.appendChild(mk('span', 'agy-p-blbl', winLabel));
-        const eta = bucket.resetTime ? fmtResetEta(bucket.resetTime) : bucket.remainingPct >= 99.9 ? '满额' : '';
+        const eta = bucket.resetTime ? fmtResetClock(bucket.resetTime) + ' (' + fmtResetEta(bucket.resetTime) + ')' : bucket.remainingPct >= 99.9 ? '满额' : '';
         top.appendChild(mk('span', 'agy-p-val-sm', bucket.remainingPct + '%' + (eta ? ' · ' + eta : '')));
         bWrap.appendChild(top);
         const bar = mk('div', 'agy-p-bar');
@@ -1348,7 +1526,12 @@ export function buildClientScript(options = {}) {
         const g = q.groups[i];
         const card = mk('div', 'agy-p-qcard');
         const gHead = mk('div', 'agy-p-row');
-        gHead.appendChild(mk('span', 'agy-p-qname', g.label));
+        const gL = mk('div', 'agy-fam-l');
+        const gd = mk('span', 'agy-fdot');
+        gd.style.background = g.id === 'gemini' ? '#38bdf8' : '#a855f7';
+        gL.appendChild(gd);
+        gL.appendChild(mk('span', 'agy-p-qname', g.label));
+        gHead.appendChild(gL);
         if (q.activeFamily && g.id === q.activeFamily) gHead.appendChild(mk('span', 'agy-p-tag', '当前'));
         card.appendChild(gHead);
         renderBucketLine(card, '5H 限额', g.fiveHour);
@@ -1383,12 +1566,35 @@ export function buildClientScript(options = {}) {
       activeAccountId: ledgerPayload.activeAccountId || currentLedger?.activeAccountId || null,
       accounts: ledgerPayload.accounts,
     };
-    if (popoverOpen && activeTab === 'accounts') renderPopover();
+    if (popoverOpen && activeTab === 'accounts' && !isPopoverInputFocused() && !editingAccId) {
+      renderPopover();
+    }
+  }
+
+  function updateCloudStatus(statusPayload) {
+    if (!statusPayload || typeof statusPayload !== 'object') return;
+    const wasBusy = cloudBusy;
+    cloudBusy = false;
+    currentCloudStatus = statusPayload;
+    if (!cloudFormUrl && statusPayload.url) cloudFormUrl = statusPayload.url;
+    syncCloudDot();
+    if (wasBusy) {
+      if (statusPayload.state === 'ok') showToast('云端同步成功（共 ' + statusPayload.accountCount + ' 个账号）');
+      else if (statusPayload.state === 'error') showToast('云端同步失败：' + (statusPayload.lastError || '请检查配置'));
+    }
+    if (popoverOpen && activeTab === 'cloud' && !isPopoverInputFocused()) {
+      renderPopover();
+    }
   }
 
   function drainLedgerOps() {
     if (pendingLedgerOps.length === 0) return [];
     return pendingLedgerOps.splice(0, pendingLedgerOps.length);
+  }
+
+  function drainCloudActions() {
+    if (pendingCloudActions.length === 0) return [];
+    return pendingCloudActions.splice(0, pendingCloudActions.length);
   }
 
   function updateMetrics(snapshot) {
@@ -1414,21 +1620,13 @@ export function buildClientScript(options = {}) {
 
   function setEnabled(next) {
     const target = Boolean(next);
-    if (target === enabled) {
-      syncPill();
-      return enabled;
-    }
+    if (target === enabled) { syncPill(); return enabled; }
     enabled = target;
     try { win.localStorage?.setItem?.(STORAGE_KEY, enabled ? '1' : '0'); } catch {}
-    if (enabled) {
-      startObserver();
-      applyFullPass();
-    } else {
+    if (enabled) { startObserver(); applyFullPass(); }
+    else {
       pendingNodes.clear();
-      if (observer) {
-        observer.disconnect();
-        observer = null;
-      }
+      if (observer) { observer.disconnect(); observer = null; }
       restoreAll();
       syncPill();
     }
@@ -1436,9 +1634,7 @@ export function buildClientScript(options = {}) {
     return enabled;
   }
 
-  function toggle() {
-    return setEnabled(!enabled);
-  }
+  function toggle() { return setEnabled(!enabled); }
 
   function onDocClickOutside(ev) {
     if (!popoverOpen || !popoverEl || !dockEl) return;
@@ -1450,6 +1646,9 @@ export function buildClientScript(options = {}) {
       cur = cur.parentNode;
     }
     popoverOpen = false;
+    editingAccId = null;
+    confirmDeleteId = null;
+    confirmCloudClear = false;
     renderPopover();
   }
 
@@ -1478,8 +1677,7 @@ export function buildClientScript(options = {}) {
   function mountUi() {
     if (!CFG.showToggle || !doc.head || !doc.body) return;
     for (const id of [STYLE_ID, THEME_STYLE_ID, DOCK_ID, PILL_ID, POPOVER_ID, 'agy-zh-toast-v1']) {
-      const old = doc.getElementById?.(id);
-      if (old) old.remove();
+      doc.getElementById?.(id)?.remove();
     }
 
     const themeStyle = doc.createElement('style');
@@ -1494,18 +1692,18 @@ export function buildClientScript(options = {}) {
     style.textContent =
       '@keyframes agyPopIn{from{opacity:0;transform:translateY(-5px) scale(.985)}to{opacity:1;transform:none}}' +
       '#' + DOCK_ID + '[data-mode="dark"],#' + POPOVER_ID + '[data-mode="dark"],.agy-toast[data-mode="dark"]{' +
-      '--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(15,23,42,0.96);--agy-card:rgba(30,41,59,0.68);--agy-sub:rgba(15,23,42,0.58);' +
-      '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.22);--agy-acc:#38bdf8;' +
-      '--agy-shadow:0 4px 16px rgba(0,0,0,0.28);--agy-pop-shadow:0 18px 44px rgba(0,0,0,0.5);' +
+      '--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(13,18,30,0.97);--agy-card:rgba(30,41,59,0.68);--agy-sub:rgba(15,23,42,0.62);' +
+      '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.2);--agy-acc:#38bdf8;' +
+      '--agy-shadow:0 4px 16px rgba(0,0,0,0.28);--agy-pop-shadow:0 20px 50px rgba(0,0,0,0.55);' +
       '}' +
       '#' + DOCK_ID + '[data-mode="light"],#' + POPOVER_ID + '[data-mode="light"],.agy-toast[data-mode="light"]{' +
-      '--agy-bg:rgba(255,255,255,0.88);--agy-pop:rgba(255,255,255,0.97);--agy-card:rgba(241,245,249,0.86);--agy-sub:rgba(248,250,252,0.95);' +
+      '--agy-bg:rgba(255,255,255,0.9);--agy-pop:rgba(255,255,255,0.98);--agy-card:rgba(241,245,249,0.86);--agy-sub:rgba(248,250,252,0.96);' +
       '--agy-ink:#0f172a;--agy-ink2:#334155;--agy-mut:#64748b;--agy-line:rgba(15,23,42,0.11);--agy-acc:#0284c7;' +
-      '--agy-shadow:0 2px 10px rgba(15,23,42,0.08);--agy-pop-shadow:0 16px 40px rgba(15,23,42,0.14);' +
+      '--agy-shadow:0 2px 10px rgba(15,23,42,0.08);--agy-pop-shadow:0 18px 44px rgba(15,23,42,0.15);' +
       '}' +
       '#' + DOCK_ID + '{' +
       'position:fixed;top:11px;right:204px;z-index:2147483000;-webkit-app-region:no-drag;' +
-      'display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 5px;border-radius:999px;overflow:hidden;' +
+      'display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 6px;border-radius:999px;overflow:hidden;' +
       'border:1px solid var(--agy-line);background:var(--agy-bg);color:var(--agy-ink);' +
       'font:500 11.5px/1 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
       'backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:var(--agy-shadow);user-select:none;' +
@@ -1517,7 +1715,8 @@ export function buildClientScript(options = {}) {
       'border:none;border-radius:999px;background:transparent;color:inherit;font:inherit;cursor:pointer;transition:background .14s ease;' +
       '}' +
       '#' + PILL_ID + ':hover,#' + METRICS_BTN_ID + ':hover{background:rgba(148,163,184,0.16);}' +
-      '#' + DOCK_ID + ' .agy-zh-dot{width:6px;height:6px;border-radius:50%;display:inline-block;}' +
+      '.agy-zh-dot,.agy-cloud-dot{width:6px;height:6px;border-radius:50%;display:inline-block;flex-shrink:0;}' +
+      '.agy-cloud-dot{margin-right:3px;display:none;}' +
       '#' + DOCK_ID + ' .agy-d-sep{width:1px;height:13px;background:var(--agy-line);margin:0 1px;}' +
       '.agy-m-item{display:inline-flex;align-items:center;gap:5px;}' +
       '.agy-m-item+.agy-m-item::before{content:"·";opacity:.42;color:var(--agy-mut);}' +
@@ -1531,81 +1730,107 @@ export function buildClientScript(options = {}) {
       '#' + DOCK_ID + '[data-mode="dark"] .agy-m-quota{color:#c084fc;}' +
       '#' + DOCK_ID + '[data-mode="dark"] .agy-m-amber{color:#fbbf24;}' +
       '.agy-m-dim{color:var(--agy-mut);}' +
-      '@media (max-width:1080px){#' + DOCK_ID + ' .agy-m-opt{display:none;}}' +
+      '@media (max-width:1120px){#' + DOCK_ID + ' .agy-m-opt{display:none;}}' +
       '#' + POPOVER_ID + '{' +
-      'position:fixed;top:46px;right:204px;z-index:2147483001;width:374px;max-width:calc(100vw - 32px);-webkit-app-region:no-drag;' +
-      'padding:13px 14px;border-radius:15px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);' +
+      'position:fixed;top:46px;right:204px;z-index:2147483001;width:396px;max-width:calc(100vw - 28px);-webkit-app-region:no-drag;' +
+      'padding:14px 15px;border-radius:16px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);' +
       'font:400 12px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
       'backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:var(--agy-pop-shadow);display:none;animation:agyPopIn .14s ease;' +
       '}' +
-      '.agy-p-tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;padding:3px;border-radius:10px;background:var(--agy-card);margin-bottom:10px;}' +
-      '.agy-p-tab{border:none;border-radius:7px;padding:5px 6px;background:transparent;color:var(--agy-mut);font:500 11.5px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
-      '.agy-p-tab.is-on{background:var(--agy-pop);color:var(--agy-ink);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,0.12);}' +
+      '.agy-p-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:3px;border-radius:10px;background:var(--agy-card);margin-bottom:11px;}' +
+      '.agy-p-tab{border:none;border-radius:7px;padding:5px 4px;background:transparent;color:var(--agy-mut);font:500 11.5px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
+      '.agy-p-tab:hover{color:var(--agy-ink);}' +
+      '.agy-p-tab.is-on{background:var(--agy-pop);color:var(--agy-ink);font-weight:650;box-shadow:0 1px 4px rgba(0,0,0,0.12);}' +
       '.agy-p-head{margin-bottom:10px;}' +
       '.agy-p-title-wrap{display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
-      '.agy-p-title{font-size:13px;font-weight:650;color:var(--agy-ink);}' +
-      '.agy-p-badge{font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(56,189,248,0.16);color:var(--agy-acc);}' +
+      '.agy-p-title{font-size:13.5px;font-weight:650;color:var(--agy-ink);}' +
+      '.agy-p-badge{font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(56,189,248,0.16);color:var(--agy-acc);flex-shrink:0;}' +
       '.agy-p-sub{font-size:11px;color:var(--agy-mut);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
       '.agy-p-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;}' +
-      '.agy-p-card{padding:8px 10px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
-      '.agy-p-k{font-size:11px;color:var(--agy-mut);}' +
-      '.agy-p-v{font-size:15px;font-weight:650;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;}' +
-      '.agy-p-s{font-size:11px;color:var(--agy-mut);margin-top:2px;}' +
-      '.agy-p-sec{padding-top:8px;margin-top:8px;border-top:1px solid var(--agy-line);}' +
+      '.agy-p-card{padding:9px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
+      '.agy-p-k{font-size:11px;color:var(--agy-mut);font-weight:500;}' +
+      '.agy-p-v{font-size:15.5px;font-weight:700;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;}' +
+      '.agy-p-s{font-size:10.5px;color:var(--agy-mut);margin-top:2px;}' +
+      '.agy-p-sec{padding-top:9px;margin-top:9px;border-top:1px solid var(--agy-line);}' +
       '.agy-p-row{display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
-      '.agy-p-val-sm{font-size:11px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;}' +
+      '.agy-fam-l{display:flex;align-items:center;gap:6px;min-width:0;}' +
+      '.agy-fdot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}' +
+      '.agy-p-val-sm{font-size:11px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;white-space:nowrap;}' +
       '.agy-p-bar{height:5px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-top:5px;}' +
       '.agy-p-fill{height:100%;border-radius:999px;transition:width .25s ease;}' +
-      '.agy-p-tot-line{font-size:11px;color:var(--agy-ink2);margin-top:3px;}' +
+      '.agy-p-tot-line{font-size:11px;color:var(--agy-ink2);margin-top:3px;font-variant-numeric:tabular-nums;}' +
       '.agy-p-qcard{margin-top:7px;padding:8px 10px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
-      '.agy-p-qname{font-size:11.5px;color:var(--agy-ink);font-weight:600;}' +
-      '.agy-p-tag{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(34,197,94,0.16);color:#16a34a;}' +
+      '.agy-p-qname{font-size:11.5px;color:var(--agy-ink);font-weight:650;}' +
+      '.agy-p-tag{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(34,197,94,0.16);color:#16a34a;flex-shrink:0;}' +
       '#' + POPOVER_ID + '[data-mode="dark"] .agy-p-tag{color:#86efac;}' +
-      '.agy-p-bwrap{margin-top:5px;}' +
+      '.agy-p-bwrap{margin-top:6px;}' +
       '.agy-p-blbl{font-size:11px;color:var(--agy-mut);}' +
-      '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;margin-top:10px;padding-top:8px;border-top:1px solid var(--agy-line);}' +
+      '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:11px;padding-top:9px;border-top:1px solid var(--agy-line);}' +
       '.agy-p-acts{display:flex;gap:6px;}' +
-      '.agy-p-btn{padding:3px 9px;border-radius:7px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;cursor:pointer;}' +
+      '.agy-p-btn{padding:4px 10px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11.5px;font-weight:500;cursor:pointer;transition:all .14s ease;}' +
       '.agy-p-btn:hover{border-color:var(--agy-acc);color:var(--agy-acc);}' +
+      '.agy-p-btn:disabled{opacity:.55;cursor:not-allowed;}' +
+      '.agy-p-btn-pri{background:var(--agy-acc);border-color:var(--agy-acc);color:#fff;}' +
+      '.agy-p-btn-pri:hover{color:#fff;filter:brightness(1.08);}' +
+      '.agy-btn-danger:hover{border-color:#ef4444;color:#ef4444;}' +
+      '.agy-in{width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-sub);color:var(--agy-ink);font:12px/1.3 inherit;outline:none;margin-bottom:7px;}' +
+      '.agy-in:focus{border-color:var(--agy-acc);box-shadow:0 0 0 2px rgba(56,189,248,0.18);}' +
+      '.agy-in-sm{padding:5px 8px;font-size:11.5px;margin-bottom:5px;}' +
       '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;}' +
       '.agy-acc-pills{display:flex;flex-wrap:wrap;gap:4px;}' +
-      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:11px;cursor:pointer;}' +
+      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:11px;cursor:pointer;}' +
       '.agy-acc-pill.is-on{border-color:var(--agy-acc);background:rgba(56,189,248,0.14);color:var(--agy-acc);font-weight:600;}' +
-      '.agy-acc-best{padding:7px 9px;border-radius:9px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.28);color:#15803d;font-size:11px;font-weight:500;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;}' +
-      '#' + POPOVER_ID + '[data-mode="dark"] .agy-acc-best{color:#86efac;}' +
+      '.agy-acc-best{display:flex;align-items:center;gap:7px;padding:7px 9px;border-radius:10px;background:rgba(34,197,94,0.11);border:1px solid rgba(34,197,94,0.28);margin-bottom:8px;cursor:pointer;}' +
+      '.agy-best-pill{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:#16a34a;color:#fff;flex-shrink:0;}' +
+      '.agy-best-txt{font-size:11px;font-weight:600;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
       '.agy-acc-empty{padding:16px 8px;text-align:center;color:var(--agy-mut);font-size:11.5px;}' +
-      '.agy-acc-list{max-height:350px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:2px;}' +
+      '.agy-acc-list{max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:3px;}' +
+      '.agy-acc-list::-webkit-scrollbar{width:4px;}.agy-acc-list::-webkit-scrollbar-thumb{background:rgba(148,163,184,0.3);border-radius:999px;}' +
       '.agy-acc-card{padding:9px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
       '.agy-acc-card.is-cur{border-color:var(--agy-acc);}' +
       '.agy-acc-id{display:flex;align-items:center;gap:4px;min-width:0;flex:1;}' +
       '.agy-acc-mail{font-size:11.5px;font-weight:650;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;}' +
       '.agy-acc-mail:hover{color:var(--agy-acc);}' +
-      '.agy-acc-pin-tag{font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.18);color:#d97706;}' +
+      '.agy-acc-pin-tag{font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.18);color:#d97706;flex-shrink:0;}' +
       '.agy-acc-grp-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(139,92,246,0.16);color:#8b5cf6;flex-shrink:0;}' +
       '.agy-acc-ops{display:flex;gap:3px;flex-shrink:0;}' +
-      '.agy-mini-btn{padding:1px 5px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10px;cursor:pointer;}' +
-      '.agy-mini-btn:hover{color:var(--agy-ink);border-color:var(--agy-acc);}' +
-      '.agy-mini-del:hover{color:#ef4444;border-color:rgba(239,68,68,0.5);}' +
+      '.agy-mini-btn{padding:2px 6px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10.5px;cursor:pointer;}' +
+      '.agy-mini-btn:hover,.agy-mini-btn.is-on{color:var(--agy-acc);border-color:var(--agy-acc);}' +
+      '.agy-mini-pri{background:var(--agy-acc);border-color:var(--agy-acc);color:#fff;}' +
+      '.agy-mini-pri:hover{color:#fff;}' +
+      '.agy-mini-del:hover,.agy-mini-del.is-danger{color:#ef4444;border-color:#ef4444;background:rgba(239,68,68,0.12);}' +
+      '.agy-edit-box{margin-top:8px;padding:8px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-edit-foot{margin-top:4px;}' +
+      '.agy-chk-lbl{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--agy-ink2);cursor:pointer;}' +
       '.agy-acc-stack{display:flex;flex-direction:column;gap:6px;margin-top:7px;}' +
-      '.agy-acc-col{padding:6px 8px;border-radius:8px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
-      '.agy-acc-fam{font-size:10.5px;font-weight:650;color:var(--agy-ink);margin-bottom:3px;}' +
-      '.agy-acc-wrow{margin-top:3px;}' +
+      '.agy-acc-col{padding:7px 8px;border-radius:8px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-acc-fam{font-size:11px;font-weight:650;color:var(--agy-ink);}' +
+      '.agy-acc-wrow{margin-top:4px;}' +
       '.agy-bar-thin{height:4px;margin-top:3px;}' +
       '.agy-acc-rec{font-size:10.5px;color:#10b981;font-weight:600;}' +
-      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);margin-top:5px;font-variant-numeric:tabular-nums;}' +
+      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);margin-top:6px;font-variant-numeric:tabular-nums;}' +
       '.agy-acc-meta{font-size:10.5px;color:var(--agy-mut);margin-top:4px;}' +
+      '.agy-cs-box{padding:10px 11px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);margin-bottom:10px;}' +
+      '.agy-cs-box.is-ok{border-color:rgba(34,197,94,0.36);}' +
+      '.agy-cs-box.is-error{border-color:rgba(239,68,68,0.42);}' +
+      '.agy-cs-title{font-size:12px;font-weight:650;color:var(--agy-ink);}' +
+      '.agy-cs-sub{font-size:11px;color:var(--agy-mut);margin-top:4px;word-break:break-all;}' +
+      '.agy-cs-err{font-size:11px;color:#ef4444;margin-top:4px;font-weight:500;}' +
+      '.agy-field{margin-bottom:6px;}' +
+      '.agy-field-lbl{font-size:11px;font-weight:500;color:var(--agy-ink2);margin-bottom:4px;}' +
+      '.agy-cs-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;margin-bottom:10px;}' +
+      '.agy-cs-guide{padding:9px 10px;border-radius:10px;background:var(--agy-sub);border:1px dashed var(--agy-line);}' +
+      '.agy-cs-step{font-size:11px;color:var(--agy-mut);margin-top:3px;}' +
       '.agy-set-sec{margin-bottom:11px;}' +
       '.agy-theme-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px;}' +
       '.agy-theme-chip{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:9px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;cursor:pointer;}' +
       '.agy-theme-chip.is-on{border-color:var(--agy-acc);box-shadow:0 0 0 1px var(--agy-acc);font-weight:600;}' +
       '.agy-swatch{width:14px;height:14px;border-radius:50%;border:1px solid rgba(128,128,128,0.35);flex-shrink:0;}' +
       '.agy-adot{width:8px;height:8px;border-radius:50%;display:inline-block;}' +
-      '.agy-sw-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;margin-top:5px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);cursor:pointer;}' +
-      '.agy-sw-l{min-width:0;}' +
-      '.agy-sw-t{font-size:11.5px;font-weight:600;color:var(--agy-ink);}' +
-      '.agy-sw-d{font-size:10.5px;color:var(--agy-mut);}' +
+      '.agy-sw-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 9px;margin-top:5px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);cursor:pointer;}' +
+      '.agy-sw-l{min-width:0;}.agy-sw-t{font-size:11.5px;font-weight:600;color:var(--agy-ink);}.agy-sw-d{font-size:10.5px;color:var(--agy-mut);}' +
       '.agy-sw-chk{width:15px;height:15px;accent-color:var(--agy-acc);cursor:pointer;flex-shrink:0;}' +
-      '.agy-toast{position:fixed;top:48px;left:50%;transform:translateX(-50%) translateY(-6px);z-index:2147483002;padding:6px 13px;border-radius:999px;background:var(--agy-pop);color:var(--agy-ink);border:1px solid var(--agy-line);box-shadow:var(--agy-pop-shadow);font:500 12px/1.2 system-ui,sans-serif;opacity:0;pointer-events:none;transition:all .16s ease;}' +
+      '.agy-toast{position:fixed;top:48px;left:50%;transform:translateX(-50%) translateY(-6px);z-index:2147483002;padding:6px 14px;border-radius:999px;background:var(--agy-pop);color:var(--agy-ink);border:1px solid var(--agy-line);box-shadow:var(--agy-pop-shadow);font:500 12px/1.2 system-ui,sans-serif;opacity:0;pointer-events:none;transition:all .16s ease;}' +
       '.agy-toast.is-show{opacity:1;transform:translateX(-50%) translateY(0);}';
     doc.head.appendChild(style);
 
@@ -1623,12 +1848,15 @@ export function buildClientScript(options = {}) {
 
     const sep = mk('span', 'agy-d-sep');
 
+    const cDot = mk('span', 'agy-cloud-dot');
+
     const mBtn = mk('button');
     mBtn.id = METRICS_BTN_ID;
     mBtn.type = 'button';
-    mBtn.title = '点击展开/收起实时监控、多号额度与外观设置';
+    mBtn.title = '点击展开监控、多号额度、云同步与外观设置';
     mBtn.addEventListener('click', () => {
       popoverOpen = !popoverOpen;
+      if (!popoverOpen) { editingAccId = null; confirmDeleteId = null; confirmCloudClear = false; }
       renderPopover();
       if (popoverOpen) pollSameOriginMetrics(true);
     });
@@ -1639,6 +1867,7 @@ export function buildClientScript(options = {}) {
 
     dock.appendChild(btn);
     dock.appendChild(sep);
+    dock.appendChild(cDot);
     dock.appendChild(mBtn);
     dock.appendChild(prog);
     doc.body.appendChild(dock);
@@ -1647,14 +1876,8 @@ export function buildClientScript(options = {}) {
     pop.id = POPOVER_ID;
     doc.body.appendChild(pop);
 
-    dockEl = dock;
-    pillEl = btn;
-    sepEl = sep;
-    statusDotEl = dot;
-    labelEl = text;
-    metricsBtnEl = mBtn;
-    ctxTrackFillEl = progFill;
-    popoverEl = pop;
+    dockEl = dock; pillEl = btn; sepEl = sep; statusDotEl = dot; labelEl = text;
+    cloudDotEl = cDot; metricsBtnEl = mBtn; ctxTrackFillEl = progFill; popoverEl = pop;
 
     applyThemePrefs();
     syncPill();
@@ -1663,11 +1886,9 @@ export function buildClientScript(options = {}) {
   }
 
   function onKeyDown(ev) {
-    if (ev && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-      if (String(ev.key || '').toLowerCase() === 'z') {
-        ev.preventDefault?.();
-        toggle();
-      }
+    if (ev && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && String(ev.key || '').toLowerCase() === 'z') {
+      ev.preventDefault?.();
+      toggle();
     }
   }
 
@@ -1687,9 +1908,7 @@ export function buildClientScript(options = {}) {
       }
       if (pendingNodes.size > 0) scheduleFlush();
     });
-    observer.observe(root, {
-      subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTRS,
-    });
+    observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTRS });
   }
 
   function startHostThemeWatcher() {
@@ -1698,9 +1917,7 @@ export function buildClientScript(options = {}) {
       hostThemeObserver = new win.MutationObserver(() => {
         if (!disposed && prefs.theme === 'native') applyThemePrefs();
       });
-      hostThemeObserver.observe(doc.documentElement, {
-        attributes: true, attributeFilter: ['style', 'class', 'data-theme'],
-      });
+      hostThemeObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ['style', 'class', 'data-theme'] });
     } catch {}
   }
 
@@ -1710,10 +1927,7 @@ export function buildClientScript(options = {}) {
     if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = null; }
     if (codeTimer) { clearInterval(codeTimer); codeTimer = null; }
     if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
-    if (origFetch) {
-      try { win.fetch = origFetch; } catch {}
-      origFetch = null;
-    }
+    if (origFetch) { try { win.fetch = origFetch; } catch {} origFetch = null; }
     cachedCsrfToken = null;
     if (rafId) {
       if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(rafId);
@@ -1760,6 +1974,8 @@ export function buildClientScript(options = {}) {
       theme: prefs.theme,
       accent: prefs.accent,
       effectiveMode: resolveEffectiveMode(),
+      cloudConfigured: Boolean(currentCloudStatus?.configured),
+      cloudState: currentCloudStatus?.state || 'unconfigured',
       dictExactCount: exactKeys.length,
       dictPatternCount: compiledPatterns.length,
       translatedTextNodes: counts.textCount,
@@ -1777,18 +1993,16 @@ export function buildClientScript(options = {}) {
     isEnabled: () => enabled,
     setEnabled,
     toggle,
-    setTheme(id) {
-      prefs.theme = id;
-      savePrefs();
-      applyThemePrefs();
-      if (popoverOpen) renderPopover();
-    },
+    setTheme(id) { prefs.theme = id; savePrefs(); applyThemePrefs(); if (popoverOpen) renderPopover(); },
     getPrefs: () => ({ ...prefs }),
     updateMetrics,
     getMetrics: () => currentMetrics,
     updateLedger,
     getLedger: () => currentLedger,
+    updateCloudStatus,
+    getCloudStatus: () => currentCloudStatus,
     drainLedgerOps,
+    drainCloudActions,
     getStats,
     dispose,
   };
@@ -1805,10 +2019,7 @@ export function buildClientScript(options = {}) {
     doc.addEventListener?.('click', onDocClickOutside, true);
     doc.addEventListener?.('input', onComposerKeyInput, true);
     doc.addEventListener?.('focusout', onComposerFocusOut, true);
-    if (enabled) {
-      startObserver();
-      applyFullPass();
-    }
+    if (enabled) { startObserver(); applyFullPass(); }
     enhanceCodeBlocks();
     metricsTimer = setInterval(() => {
       positionDockInTopbar();

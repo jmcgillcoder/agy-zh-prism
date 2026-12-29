@@ -32,7 +32,11 @@ export function loadCloudConfig(cfgPath = getCloudConfigPath()) {
 
 export function saveCloudConfig({ url, token }, cfgPath = getCloudConfigPath()) {
   const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
-  const cleanToken = String(token || '').trim();
+  let cleanToken = String(token || '').trim();
+  if (!cleanToken) {
+    const existing = loadCloudConfig(cfgPath);
+    if (existing?.token) cleanToken = existing.token;
+  }
   if (!/^https?:\/\/.+/.test(cleanUrl)) {
     throw new Error('云端地址必须以 https:// 或 http:// 开头');
   }
@@ -56,6 +60,29 @@ export function clearCloudConfig(cfgPath = getCloudConfigPath()) {
   return false;
 }
 
+export function getPublicCloudStatus(extra = {}, cfgPath = getCloudConfigPath()) {
+  const cfg = loadCloudConfig(cfgPath);
+  if (!cfg) {
+    return {
+      configured: false,
+      url: '',
+      state: 'unconfigured',
+      lastSyncAt: null,
+      lastError: null,
+      accountCount: 0,
+      ...extra,
+    };
+  }
+  return {
+    configured: true,
+    url: cfg.url,
+    state: extra.state || 'idle',
+    lastSyncAt: extra.lastSyncAt || null,
+    lastError: extra.lastError || null,
+    accountCount: typeof extra.accountCount === 'number' ? extra.accountCount : 0,
+  };
+}
+
 export async function syncLedgerWithCloud(ledger, { config = loadCloudConfig(), fetchImpl = globalThis.fetch } = {}) {
   if (!config || typeof fetchImpl !== 'function') {
     return { skipped: true, ok: false };
@@ -65,7 +92,6 @@ export async function syncLedgerWithCloud(ledger, { config = loadCloudConfig(), 
   const outgoing = (ledger.accounts || []).map((a) => {
     if (a?.id) {
       localExtras.set(a.id, {
-        sessionMap: a.sessionMap || null,
         tokenStats: a.tokenStats || null,
         groupName: a.groupName || '',
       });
@@ -80,10 +106,17 @@ export async function syncLedgerWithCloud(ledger, { config = loadCloudConfig(), 
       'Content-Type': 'application/json',
       Authorization: `Bearer ${config.token}`,
     },
-    body: JSON.stringify({ accounts: outgoing }),
-    signal: AbortSignal.timeout(6000),
+    body: JSON.stringify({
+      schemaVersion: ledger.version || 2,
+      accounts: outgoing,
+      deleted: ledger.deleted || {},
+    }),
+    signal: AbortSignal.timeout(7000),
   });
 
+  if (res.status === 401) {
+    throw new Error('SYNC_TOKEN 校验失败 (HTTP 401)');
+  }
   if (!res.ok) {
     throw new Error(`云端同步失败 HTTP ${res.status}`);
   }
@@ -92,21 +125,41 @@ export async function syncLedgerWithCloud(ledger, { config = loadCloudConfig(), 
     throw new Error('云端返回数据异常');
   }
 
+  const localIsV2 = (ledger.version || 1) >= 2;
   const mergedLocal = data.accounts.map((a) => {
     const ex = localExtras.get(a.id);
     if (!ex) return a;
+    let tokenStats = a.tokenStats || null;
+    if (localIsV2) {
+      const remoteV = Number(tokenStats?.v) || 1;
+      if (!tokenStats || remoteV < 2) {
+        // Never let an older v1 Worker overwrite local v2 deduplicated stats
+        tokenStats = ex.tokenStats || null;
+      } else if (ex.tokenStats && !tokenStats.speedSec && ex.tokenStats.speedSec) {
+        tokenStats = {
+          ...tokenStats,
+          speedOutput: ex.tokenStats.speedOutput || 0,
+          speedSec: ex.tokenStats.speedSec || 0,
+        };
+      }
+    } else if (!tokenStats && ex.tokenStats) {
+      tokenStats = ex.tokenStats;
+    }
     return {
       ...a,
       ...('groupName' in a ? {} : ex.groupName ? { groupName: ex.groupName } : {}),
-      ...(a.tokenStats ? {} : ex.tokenStats ? { tokenStats: ex.tokenStats } : {}),
-      ...(ex.sessionMap ? { sessionMap: ex.sessionMap } : {}),
+      tokenStats,
     };
   });
 
-  const before = JSON.stringify(ledger.accounts || []);
-  const after = JSON.stringify(mergedLocal);
+  const nextDeleted =
+    data.deleted && typeof data.deleted === 'object' ? data.deleted : ledger.deleted || {};
+
+  const before = JSON.stringify({ a: ledger.accounts || [], d: ledger.deleted || {} });
+  const after = JSON.stringify({ a: mergedLocal, d: nextDeleted });
   if (before !== after) {
     ledger.accounts = mergedLocal;
+    ledger.deleted = nextDeleted;
   }
 
   return {

@@ -14,6 +14,7 @@ import {
 } from './account-ledger.mjs';
 import {
   clearCloudConfig,
+  getPublicCloudStatus,
   loadCloudConfig,
   saveCloudConfig,
   syncLedgerWithCloud,
@@ -98,11 +99,15 @@ async function cmdInject(explicitPort, { silent = false } = {}) {
       if (up.changed) saveLedger(ledger);
     }
     const initialLedger = { activeAccountId, accounts: ledger.accounts };
+    const initialCloudStatus = getPublicCloudStatus({
+      accountCount: ledger.accounts.length,
+    });
     const script = buildClientScript({
       defaultEnabled: true,
       showToggle: true,
       initialMetrics,
       initialLedger,
+      initialCloudStatus,
     });
     await client.send('Page.enable');
     const prevId = await client.evaluate('window.__AGY_ZH_PERSIST_ID__ || null');
@@ -271,6 +276,7 @@ async function cmdWatch(explicitPort, intervalMs) {
         }
         if (dirty) saveLedger(ledger);
         const ledgerPayload = { activeAccountId, accounts: ledger.accounts };
+        const cloudStatus = getPublicCloudStatus({ accountCount: ledger.accounts.length });
         const existing = await client.evaluate(
           'window.__AGY_ZH__ ? window.__AGY_ZH__.version : null',
         );
@@ -280,6 +286,7 @@ async function cmdWatch(explicitPort, intervalMs) {
             showToggle: true,
             initialMetrics: snapshot,
             initialLedger: ledgerPayload,
+            initialCloudStatus: cloudStatus,
           });
           await client.send('Page.enable');
           const persisted = await client.send(

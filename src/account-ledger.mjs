@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+export const LEDGER_SCHEMA_VERSION = 2;
+
 export function getDefaultLedgerPath() {
   if (process.env.AGY_LEDGER_PATH) {
     return path.resolve(process.env.AGY_LEDGER_PATH);
@@ -31,6 +33,72 @@ export function maskEmail(email) {
   const domain = s.slice(at + 1);
   const head = local.slice(0, Math.min(2, local.length));
   return `${head}***@${domain}`;
+}
+
+function toPosInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function toPosNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function emptyTokenTotals() {
+  return {
+    v: LEDGER_SCHEMA_VERSION,
+    sessions: 0,
+    calls: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    totalTokens: 0,
+    speedOutput: 0,
+    speedSec: 0,
+    avgCacheHitRate: null,
+    avgTokPerSec: null,
+    lastTokPerSec: null,
+    lastModel: null,
+  };
+}
+
+function finalizeTokenStats(raw) {
+  if (!raw) return null;
+  const calls = toPosInt(raw.calls);
+  const inputTokens = toPosInt(raw.inputTokens);
+  const cacheReadTokens = toPosInt(raw.cacheReadTokens);
+  const outputTokens = toPosInt(raw.outputTokens);
+  const thinkingTokens = toPosInt(raw.thinkingTokens);
+  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+  if (calls === 0 && totalTokens === 0) return null;
+  const speedOutput = toPosInt(raw.speedOutput);
+  const speedSec = Number(toPosNum(raw.speedSec).toFixed(3));
+  const cacheDenom = inputTokens + cacheReadTokens;
+  return {
+    v: LEDGER_SCHEMA_VERSION,
+    sessions: Math.max(1, toPosInt(raw.sessions)),
+    calls,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    thinkingTokens,
+    totalTokens,
+    speedOutput,
+    speedSec,
+    avgCacheHitRate:
+      cacheDenom > 0 ? Number(((cacheReadTokens / cacheDenom) * 100).toFixed(1)) : null,
+    avgTokPerSec:
+      speedOutput > 0 && speedSec > 0.05
+        ? Number((speedOutput / speedSec).toFixed(1))
+        : raw.avgTokPerSec ?? null,
+    lastTokPerSec:
+      typeof raw.lastTokPerSec === 'number' && Number.isFinite(raw.lastTokPerSec)
+        ? Number(raw.lastTokPerSec.toFixed(1))
+        : null,
+    lastModel: typeof raw.lastModel === 'string' && raw.lastModel.trim() ? raw.lastModel.trim() : null,
+  };
 }
 
 /**
@@ -148,14 +216,144 @@ export function collectUpcomingResets(accounts, nowMs = Date.now(), horizonMs = 
   return items.sort((a, b) => a.resetAtMs - b.resetAtMs);
 }
 
+/**
+ * Migrate v1 ledger (where shared cascadeIds were double-counted across accounts)
+ * into v2 with global per-conversation watermarks and deduplicated delta totals.
+ */
+export function migrateV1ToV2(raw) {
+  const accounts = Array.isArray(raw?.accounts) ? raw.accounts : [];
+  const watermarks = {};
+  const cidRecords = new Map();
+
+  for (const acc of accounts) {
+    const sm = acc?.sessionMap;
+    if (!sm || typeof sm !== 'object') continue;
+    for (const [cid, s] of Object.entries(sm)) {
+      if (!s || typeof s !== 'object') continue;
+      if (!cidRecords.has(cid)) cidRecords.set(cid, []);
+      cidRecords.get(cid).push({
+        accountId: acc.id,
+        calls: toPosInt(s.calls),
+        inputTokens: toPosInt(s.inputTokens),
+        cacheReadTokens: toPosInt(s.cacheReadTokens),
+        outputTokens: toPosInt(s.outputTokens),
+        thinkingTokens: toPosInt(s.thinkingTokens),
+        speedOutput: toPosInt(s.speedOutput),
+        speedSec: toPosNum(s.speedSec),
+        updatedAt: s.updatedAt || acc.observedAt || '',
+      });
+    }
+  }
+
+  const accTotals = new Map();
+  const accSessionSets = new Map();
+  for (const acc of accounts) {
+    const init = emptyTokenTotals();
+    init.lastTokPerSec = acc?.tokenStats?.lastTokPerSec ?? null;
+    init.lastModel = acc?.tokenStats?.lastModel ?? null;
+    accTotals.set(acc.id, init);
+    accSessionSets.set(acc.id, new Set());
+  }
+
+  for (const [cid, list] of cidRecords.entries()) {
+    list.sort(
+      (a, b) =>
+        a.calls - b.calls ||
+        (Date.parse(a.updatedAt || '') || 0) - (Date.parse(b.updatedAt || '') || 0),
+    );
+    let prev = {
+      calls: 0,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      speedOutput: 0,
+      speedSec: 0,
+    };
+    let lastRec = null;
+    for (const rec of list) {
+      const dCalls = Math.max(0, rec.calls - prev.calls);
+      if (dCalls > 0) {
+        const t = accTotals.get(rec.accountId);
+        if (t) {
+          t.calls += dCalls;
+          t.inputTokens += Math.max(0, rec.inputTokens - prev.inputTokens);
+          t.cacheReadTokens += Math.max(0, rec.cacheReadTokens - prev.cacheReadTokens);
+          t.outputTokens += Math.max(0, rec.outputTokens - prev.outputTokens);
+          t.thinkingTokens += Math.max(0, rec.thinkingTokens - prev.thinkingTokens);
+          t.speedOutput += Math.max(0, rec.speedOutput - prev.speedOutput);
+          t.speedSec += Math.max(0, rec.speedSec - prev.speedSec);
+          accSessionSets.get(rec.accountId)?.add(cid);
+        }
+        prev = {
+          calls: rec.calls,
+          inputTokens: Math.max(prev.inputTokens, rec.inputTokens),
+          cacheReadTokens: Math.max(prev.cacheReadTokens, rec.cacheReadTokens),
+          outputTokens: Math.max(prev.outputTokens, rec.outputTokens),
+          thinkingTokens: Math.max(prev.thinkingTokens, rec.thinkingTokens),
+          speedOutput: Math.max(prev.speedOutput, rec.speedOutput),
+          speedSec: Math.max(prev.speedSec, rec.speedSec),
+        };
+      }
+      lastRec = rec;
+    }
+    if (lastRec) {
+      watermarks[cid] = {
+        ...prev,
+        lastAccountId: lastRec.accountId,
+        updatedAt: lastRec.updatedAt,
+      };
+    }
+  }
+
+  const migratedAccounts = accounts.map((acc) => {
+    const { sessionMap: _drop, ...rest } = acc || {};
+    const t = accTotals.get(acc.id);
+    if (t) {
+      t.sessions = accSessionSets.get(acc.id)?.size || 0;
+    }
+    return {
+      ...rest,
+      groupName: String(rest.groupName || '').slice(0, 30),
+      note: String(rest.note || '').slice(0, 60),
+      tokenStats: finalizeTokenStats(t),
+    };
+  });
+
+  return {
+    version: LEDGER_SCHEMA_VERSION,
+    accounts: migratedAccounts,
+    deleted: raw?.deleted && typeof raw.deleted === 'object' ? { ...raw.deleted } : {},
+    watermarks,
+  };
+}
+
 export function loadLedger(ledgerPath = getDefaultLedgerPath()) {
   try {
-    if (!fs.existsSync(ledgerPath)) return { version: 1, accounts: [] };
+    if (!fs.existsSync(ledgerPath)) {
+      return { version: LEDGER_SCHEMA_VERSION, accounts: [], deleted: {}, watermarks: {} };
+    }
     const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
-    if (!parsed || !Array.isArray(parsed.accounts)) return { version: 1, accounts: [] };
-    return { version: 1, accounts: parsed.accounts };
+    if (!parsed || !Array.isArray(parsed.accounts)) {
+      return { version: LEDGER_SCHEMA_VERSION, accounts: [], deleted: {}, watermarks: {} };
+    }
+    if ((parsed.version || 1) < LEDGER_SCHEMA_VERSION) {
+      const migrated = migrateV1ToV2(parsed);
+      try {
+        saveLedger(migrated, ledgerPath);
+      } catch {
+        // Ignore migration write failure on read-only path
+      }
+      return migrated;
+    }
+    return {
+      version: LEDGER_SCHEMA_VERSION,
+      accounts: parsed.accounts,
+      deleted: parsed.deleted && typeof parsed.deleted === 'object' ? parsed.deleted : {},
+      watermarks: parsed.watermarks && typeof parsed.watermarks === 'object' ? parsed.watermarks : {},
+    };
   } catch {
-    return { version: 1, accounts: [] };
+    return { version: LEDGER_SCHEMA_VERSION, accounts: [], deleted: {}, watermarks: {} };
   }
 }
 
@@ -163,62 +361,25 @@ export function saveLedger(ledger, ledgerPath = getDefaultLedgerPath()) {
   const dir = path.dirname(ledgerPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${ledgerPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ version: 1, accounts: ledger.accounts || [] }, null, 2), 'utf8');
+  const payload = {
+    version: LEDGER_SCHEMA_VERSION,
+    accounts: ledger.accounts || [],
+    deleted: ledger.deleted || {},
+    watermarks: ledger.watermarks || {},
+  };
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
   fs.renameSync(tmp, ledgerPath);
 }
 
-function toPosInt(v) {
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
-}
-
-function summarizeSessionMap(sessionMap, prevStats = null, latestUsage = null) {
-  const entries = Object.values(sessionMap || {});
-  if (entries.length === 0) {
-    return prevStats || null;
-  }
-
-  let calls = 0;
-  let inputTokens = 0;
-  let cacheReadTokens = 0;
-  let outputTokens = 0;
-  let thinkingTokens = 0;
-  let speedOut = 0;
-  let speedSec = 0;
-
-  for (const s of entries) {
-    calls += toPosInt(s.calls);
-    inputTokens += toPosInt(s.inputTokens);
-    cacheReadTokens += toPosInt(s.cacheReadTokens);
-    outputTokens += toPosInt(s.outputTokens);
-    thinkingTokens += toPosInt(s.thinkingTokens);
-    speedOut += toPosInt(s.speedOutput);
-    speedSec += Number.isFinite(Number(s.speedSec)) && Number(s.speedSec) > 0 ? Number(s.speedSec) : 0;
-  }
-
-  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
-  const cacheDenom = inputTokens + cacheReadTokens;
-  const avgCacheHitRate =
-    cacheDenom > 0 ? Number(((cacheReadTokens / cacheDenom) * 100).toFixed(1)) : null;
-  const avgTokPerSec =
-    speedOut > 0 && speedSec > 0.05 ? Number((speedOut / speedSec).toFixed(1)) : prevStats?.avgTokPerSec ?? null;
-
-  return {
-    sessions: entries.length,
-    calls,
-    inputTokens,
-    cacheReadTokens,
-    outputTokens,
-    thinkingTokens,
-    totalTokens,
-    avgCacheHitRate,
-    avgTokPerSec,
-    lastTokPerSec:
-      latestUsage?.lastTokPerSec !== null && latestUsage?.lastTokPerSec !== undefined
-        ? latestUsage.lastTokPerSec
-        : prevStats?.lastTokPerSec ?? null,
-    lastModel: latestUsage?.modelDisplayName || prevStats?.lastModel || null,
-  };
+function pruneWatermarks(watermarks) {
+  const keys = Object.keys(watermarks);
+  if (keys.length <= 200) return;
+  keys.sort(
+    (a, b) =>
+      (Date.parse(watermarks[b]?.updatedAt || '') || 0) -
+      (Date.parse(watermarks[a]?.updatedAt || '') || 0),
+  );
+  for (const drop of keys.slice(200)) delete watermarks[drop];
 }
 
 export function upsertAccountFromSnapshot(ledger, snapshot) {
@@ -233,7 +394,18 @@ export function upsertAccountFromSnapshot(ledger, snapshot) {
     return { changed: false, activeAccountId: id };
   }
 
+  if (!ledger.watermarks || typeof ledger.watermarks !== 'object') {
+    ledger.watermarks = {};
+  }
+  if (!ledger.deleted || typeof ledger.deleted !== 'object') {
+    ledger.deleted = {};
+  }
+
   const observedAt = new Date(snapshot.updatedAt || Date.now()).toISOString();
+  if (ledger.deleted[id] && Date.parse(observedAt) > Date.parse(ledger.deleted[id])) {
+    delete ledger.deleted[id];
+  }
+
   const nextGroups = groups.map((g) => ({
     id: g.id,
     label: g.label,
@@ -243,29 +415,71 @@ export function upsertAccountFromSnapshot(ledger, snapshot) {
 
   const idx = ledger.accounts.findIndex((a) => a.id === id);
   const existing = idx >= 0 ? ledger.accounts[idx] : null;
+  const curStats = existing?.tokenStats ? { ...emptyTokenTotals(), ...existing.tokenStats } : emptyTokenTotals();
 
-  const sessionMap = { ...(existing?.sessionMap || {}) };
   const u = snapshot?.usage;
-  const cid = typeof snapshot?.cascadeId === 'string' && snapshot.cascadeId.trim() ? snapshot.cascadeId.trim() : null;
+  const cid =
+    typeof snapshot?.cascadeId === 'string' && snapshot.cascadeId.trim()
+      ? snapshot.cascadeId.trim()
+      : null;
+
+  let statsTouched = false;
   if (cid && u && toPosInt(u.calls) > 0) {
-    sessionMap[cid] = {
-      calls: toPosInt(u.calls),
+    const curCallCount = toPosInt(u.calls);
+    const curSnap = {
+      calls: curCallCount,
       inputTokens: toPosInt(u.totalInputTokens),
       cacheReadTokens: toPosInt(u.totalCacheReadTokens),
       outputTokens: toPosInt(u.totalOutputTokens),
       thinkingTokens: toPosInt(u.totalThinkingTokens),
       speedOutput: toPosInt(u.totalSpeedOutput),
-      speedSec: Number.isFinite(Number(u.totalSpeedSec)) && Number(u.totalSpeedSec) > 0 ? Number(u.totalSpeedSec) : 0,
-      updatedAt: observedAt,
+      speedSec: toPosNum(u.totalSpeedSec),
     };
-    const keys = Object.keys(sessionMap);
-    if (keys.length > 50) {
-      keys.sort((a, b) => (Date.parse(sessionMap[b].updatedAt || '') || 0) - (Date.parse(sessionMap[a].updatedAt || '') || 0));
-      for (const dropKey of keys.slice(50)) delete sessionMap[dropKey];
+    const wm = ledger.watermarks[cid];
+    if (!wm) {
+      // First time seeing this conversation globally:
+      // attribute full usage if it's a fresh conversation or the user's first account;
+      // otherwise set a clean baseline so switching accounts to view old chats never inflates counts.
+      const shouldCreditInitial = curCallCount <= 5 || ledger.accounts.length <= 1;
+      if (shouldCreditInitial) {
+        curStats.sessions += 1;
+        curStats.calls += curSnap.calls;
+        curStats.inputTokens += curSnap.inputTokens;
+        curStats.cacheReadTokens += curSnap.cacheReadTokens;
+        curStats.outputTokens += curSnap.outputTokens;
+        curStats.thinkingTokens += curSnap.thinkingTokens;
+        curStats.speedOutput += curSnap.speedOutput;
+        curStats.speedSec += curSnap.speedSec;
+        statsTouched = true;
+      }
+      ledger.watermarks[cid] = { ...curSnap, lastAccountId: id, updatedAt: observedAt };
+      pruneWatermarks(ledger.watermarks);
+    } else if (curSnap.calls > wm.calls) {
+      const dCalls = curSnap.calls - wm.calls;
+      if (wm.lastAccountId !== id) {
+        curStats.sessions += 1;
+      }
+      curStats.calls += dCalls;
+      curStats.inputTokens += Math.max(0, curSnap.inputTokens - toPosInt(wm.inputTokens));
+      curStats.cacheReadTokens += Math.max(0, curSnap.cacheReadTokens - toPosInt(wm.cacheReadTokens));
+      curStats.outputTokens += Math.max(0, curSnap.outputTokens - toPosInt(wm.outputTokens));
+      curStats.thinkingTokens += Math.max(0, curSnap.thinkingTokens - toPosInt(wm.thinkingTokens));
+      curStats.speedOutput += Math.max(0, curSnap.speedOutput - toPosInt(wm.speedOutput));
+      curStats.speedSec += Math.max(0, curSnap.speedSec - toPosNum(wm.speedSec));
+      ledger.watermarks[cid] = { ...curSnap, lastAccountId: id, updatedAt: observedAt };
+      statsTouched = true;
+    } else if (curSnap.calls < wm.calls) {
+      // Conversation rewound/undone; reset watermark cleanly without negative delta
+      ledger.watermarks[cid] = { ...curSnap, lastAccountId: id, updatedAt: observedAt };
+    }
+
+    if (statsTouched) {
+      if (typeof u.lastTokPerSec === 'number') curStats.lastTokPerSec = u.lastTokPerSec;
+      if (u.modelDisplayName) curStats.lastModel = u.modelDisplayName;
     }
   }
 
-  const tokenStats = summarizeSessionMap(sessionMap, existing?.tokenStats || null, u || null);
+  const tokenStats = finalizeTokenStats(curStats);
 
   const nextRecord = {
     id,
@@ -279,7 +493,6 @@ export function upsertAccountFromSnapshot(ledger, snapshot) {
     note: String(existing?.note || '').slice(0, 60),
     groups: nextGroups,
     tokenStats,
-    sessionMap,
   };
 
   const prevDigest = existing
@@ -304,6 +517,7 @@ export function upsertAccountFromSnapshot(ledger, snapshot) {
 
 export function applyLedgerOps(ledger, ops) {
   if (!Array.isArray(ops) || ops.length === 0) return false;
+  if (!ledger.deleted || typeof ledger.deleted !== 'object') ledger.deleted = {};
   let changed = false;
   for (const op of ops) {
     if (!op || typeof op.id !== 'string') continue;
@@ -328,8 +542,21 @@ export function applyLedgerOps(ledger, ops) {
         .slice(0, 30);
       ledger.accounts[idx].metaUpdatedAt = nowIso;
       changed = true;
+    } else if (op.op === 'meta' && op.value && typeof op.value === 'object') {
+      ledger.accounts[idx].pinned = Boolean(op.value.pinned);
+      ledger.accounts[idx].groupName = String(op.value.groupName || '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .trim()
+        .slice(0, 30);
+      ledger.accounts[idx].note = String(op.value.note || '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .trim()
+        .slice(0, 60);
+      ledger.accounts[idx].metaUpdatedAt = nowIso;
+      changed = true;
     } else if (op.op === 'delete') {
       ledger.accounts.splice(idx, 1);
+      ledger.deleted[op.id] = nowIso;
       changed = true;
     }
   }
