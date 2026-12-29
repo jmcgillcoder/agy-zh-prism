@@ -1,7 +1,7 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.8.0';
+export const RUNTIME_VERSION = '0.8.1';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
@@ -65,6 +65,12 @@ export function buildClientScript(options = {}) {
   const doc = globalThis.document;
   const win = globalThis.window || globalThis;
   if (!doc) return { ok: false, reason: 'no-document' };
+  const loc = win.location;
+  if (loc && /^(?:http|https):$/i.test(String(loc.protocol || ''))) {
+    const host = String(loc.hostname || '').toLowerCase();
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    if (!isLoopback) return { ok: false, reason: 'foreign-origin' };
+  }
 
   const SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE',
@@ -112,8 +118,8 @@ export function buildClientScript(options = {}) {
     return val;
   }
 
-  const originalTextMap = new WeakMap();
-  const originalAttrMap = new WeakMap();
+  const textStateMap = new WeakMap();
+  const attrStateMap = new WeakMap();
   const trackedTextNodes = new Set();
   const trackedElements = new Set();
   const pendingNodes = new Set();
@@ -122,6 +128,7 @@ export function buildClientScript(options = {}) {
   let prefs = {
     theme: 'native',
     accent: 'auto',
+    dockPos: 'composer',
     compactDock: false,
     cleanDiff: true,
     codeCollapse: true,
@@ -141,8 +148,11 @@ export function buildClientScript(options = {}) {
 
   let isApplying = false;
   let rafId = 0;
+  let dockPosRafId = 0;
   let observer = null;
   let hostThemeObserver = null;
+  let dockResizeObserver = null;
+  let observedComposerEl = null;
   let codeTimer = null;
   let dockEl = null;
   let pillEl = null;
@@ -326,6 +336,7 @@ export function buildClientScript(options = {}) {
   }
 
   function onComposerKeyInput(ev) {
+    scheduleDockPosition();
     if (!prefs.strictFocus) return;
     const t = ev?.target;
     if (t && t.getAttribute?.('contenteditable') === 'true') lastComposerTypeAt = Date.now();
@@ -676,9 +687,18 @@ export function buildClientScript(options = {}) {
     const parent = node.parentNode;
     if (!parent || isSkippedTextHost(parent)) return;
     const current = node.nodeValue;
+    const prev = textStateMap.get(node);
+    if (prev && current === prev.applied) return;
     const translated = translateString(current);
-    if (!translated) return;
-    if (!originalTextMap.has(node)) originalTextMap.set(node, current);
+    if (!translated) {
+      if (prev) {
+        // Host (React) replaced text with a dynamic non-translatable value (e.g. model name); stop tracking!
+        textStateMap.delete(node);
+        trackedTextNodes.delete(node);
+      }
+      return;
+    }
+    textStateMap.set(node, { orig: current, applied: translated });
     trackedTextNodes.add(node);
     node.nodeValue = translated;
   }
@@ -688,12 +708,20 @@ export function buildClientScript(options = {}) {
     if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return;
     for (let i = 0; i < ATTRS.length; i += 1) {
       const attr = ATTRS[i], val = el.getAttribute?.(attr);
-      if (!val) continue;
+      let saved = attrStateMap.get(el);
+      const prev = saved ? saved[attr] : null;
+      if (!val) {
+        if (prev) delete saved[attr];
+        continue;
+      }
+      if (prev && val === prev.applied) continue;
       const translated = translateString(val);
-      if (!translated) continue;
-      let saved = originalAttrMap.get(el);
-      if (!saved) { saved = Object.create(null); originalAttrMap.set(el, saved); }
-      if (!(attr in saved)) saved[attr] = val;
+      if (!translated) {
+        if (prev) delete saved[attr];
+        continue;
+      }
+      if (!saved) { saved = Object.create(null); attrStateMap.set(el, saved); }
+      saved[attr] = { orig: val, applied: translated };
       trackedElements.add(el);
       el.setAttribute(attr, translated);
     }
@@ -724,15 +752,52 @@ export function buildClientScript(options = {}) {
   function restoreAll() {
     isApplying = true;
     try {
-      for (const node of trackedTextNodes) if (originalTextMap.has(node)) node.nodeValue = originalTextMap.get(node);
+      for (const node of trackedTextNodes) {
+        const st = textStateMap.get(node);
+        if (st && node.nodeValue === st.applied) node.nodeValue = st.orig;
+        textStateMap.delete(node);
+      }
       trackedTextNodes.clear();
       for (const el of trackedElements) {
-        const saved = originalAttrMap.get(el);
+        const saved = attrStateMap.get(el);
         if (!saved) continue;
-        for (const attr of Object.keys(saved)) el.setAttribute?.(attr, saved[attr]);
+        for (const attr of Object.keys(saved)) {
+          const st = saved[attr];
+          if (st && el.getAttribute?.(attr) === st.applied) el.setAttribute?.(attr, st.orig);
+        }
+        attrStateMap.delete(el);
       }
       trackedElements.clear();
     } finally { isApplying = false; }
+  }
+
+  function repairStuckModelLabel() {
+    if (!doc.querySelectorAll) return;
+    try {
+      const labels = doc.querySelectorAll('[data-testid="model-selector-trigger-label"]');
+      for (let i = 0; i < labels.length; i += 1) {
+        const lbl = labels[i];
+        const first = lbl?.firstChild;
+        if (!first || first.nodeType !== 3) continue;
+        const cur = String(first.nodeValue || '').trim();
+        if (cur !== '未选择模型' && cur !== 'No Model Selected') continue;
+        const fk = Object.keys(lbl).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+        if (!fk) continue;
+        const props = fk.startsWith('__reactFiber$') ? lbl[fk]?.memoizedProps : lbl[fk];
+        const ch = props?.children;
+        const expected = typeof ch === 'string' ? ch : Array.isArray(ch) && typeof ch[0] === 'string' ? ch[0] : '';
+        if (expected && expected !== 'No Model Selected' && expected !== cur) {
+          isApplying = true;
+          try {
+            textStateMap.delete(first);
+            trackedTextNodes.delete(first);
+            first.nodeValue = expected;
+          } finally {
+            isApplying = false;
+          }
+        }
+      }
+    } catch {}
   }
 
   function applyFullPass() {
@@ -1366,6 +1431,23 @@ export function buildClientScript(options = {}) {
     aSec.appendChild(aRow);
     container.appendChild(aSec);
 
+    const pSec = mk('div', 'agy-set-sec');
+    pSec.appendChild(mk('div', 'agy-p-k', '用量信息条位置'));
+    const pRow = mk('div', 'agy-acc-pills');
+    for (const [posKey, posLbl] of [['composer', '聊天框上方（原版）'], ['topbar', '顶部标题栏']]) {
+      const btn = mk('button', 'agy-acc-pill' + ((prefs.dockPos || 'composer') === posKey ? ' is-on' : ''), posLbl);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        prefs.dockPos = posKey;
+        savePrefs();
+        positionDock();
+        renderPopover();
+      });
+      pRow.appendChild(btn);
+    }
+    pSec.appendChild(pRow);
+    container.appendChild(pSec);
+
     const fSec = mk('div', 'agy-set-sec');
     fSec.appendChild(mk('div', 'agy-p-k', '体验与汉化开关'));
     const addSwitch = (title, desc, checked, onChange) => {
@@ -1385,7 +1467,7 @@ export function buildClientScript(options = {}) {
     };
 
     addSwitch('界面中文汉化', '官方支持中文后可关闭，关闭后零监听开销', enabled, (v) => { setEnabled(v); renderPopover(); });
-    addSwitch('精简顶栏胶囊', '顶栏仅保留速度与上下文，点击展开详情', prefs.compactDock, (v) => { prefs.compactDock = v; savePrefs(); applyThemePrefs(); positionDockInTopbar(); });
+    addSwitch('精简信息条', '仅保留速度与上下文，点击展开完整监控与多号', prefs.compactDock, (v) => { prefs.compactDock = v; savePrefs(); applyThemePrefs(); positionDock(); });
     addSwitch('清爽行内 Diff', '翡翠/玫瑰柔和底色与 2.5px 左轨标识', prefs.cleanDiff, (v) => { prefs.cleanDiff = v; savePrefs(); applyThemePrefs(); });
     addSwitch('长代码块吸顶与折叠', '>=24 行代码块自动加吸顶收起栏', prefs.codeCollapse, (v) => { prefs.codeCollapse = v; savePrefs(); applyThemePrefs(); });
     addSwitch('防流式抢输入框焦点', '打字期间防止流式刷新偷走光标焦点', prefs.strictFocus, (v) => { prefs.strictFocus = v; savePrefs(); });
@@ -1652,9 +1734,103 @@ export function buildClientScript(options = {}) {
     renderPopover();
   }
 
-  function positionDockInTopbar() {
-    if (!dockEl || !win) return;
+  function findVisibleComposerBox() {
+    if (typeof doc.querySelectorAll !== 'function') return null;
     const vw = Number(win.innerWidth) || 0;
+    const vh = Number(win.innerHeight) || 0;
+    const nodes = doc.querySelectorAll('[data-testid="agent-input-box"]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const el = nodes[i];
+      const r = el.getBoundingClientRect?.();
+      if (!r || r.width < 180 || r.height < 40) continue;
+      if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) continue;
+      if (vw > 0 && (r.right <= 0 || r.left >= vw)) continue;
+      return el;
+    }
+    return null;
+  }
+
+  function bindComposerResizeObserver(box) {
+    if (typeof win.ResizeObserver !== 'function') return;
+    if (!dockResizeObserver) {
+      dockResizeObserver = new win.ResizeObserver(() => scheduleDockPosition());
+      if (doc.body) {
+        try { dockResizeObserver.observe(doc.body); } catch {}
+      }
+    }
+    if (observedComposerEl !== box) {
+      if (observedComposerEl) {
+        try { dockResizeObserver.unobserve(observedComposerEl); } catch {}
+      }
+      observedComposerEl = box || null;
+      if (observedComposerEl) {
+        try { dockResizeObserver.observe(observedComposerEl); } catch {}
+      }
+    }
+  }
+
+  function scheduleDockPosition() {
+    if (dockPosRafId || disposed) return;
+    if (typeof win.requestAnimationFrame === 'function') {
+      dockPosRafId = win.requestAnimationFrame(() => {
+        dockPosRafId = 0;
+        positionDock();
+      });
+    } else {
+      dockPosRafId = setTimeout(() => {
+        dockPosRafId = 0;
+        positionDock();
+      }, 16);
+    }
+  }
+
+  function positionDock() {
+    if (!dockEl || !win) return;
+    const html = doc.documentElement;
+    const vw = Number(win.innerWidth) || 0;
+    const vh = Number(win.innerHeight) || 0;
+    const wantComposer = (prefs.dockPos || 'composer') === 'composer';
+    const box = wantComposer ? findVisibleComposerBox() : null;
+    bindComposerResizeObserver(box);
+
+    if (box) {
+      if (html) html.setAttribute('data-agy-dock-pos', 'composer');
+      dockEl.setAttribute('data-pos', 'composer');
+      if (popoverEl) popoverEl.setAttribute('data-pos', 'composer');
+      const r = box.getBoundingClientRect();
+      const leftPx = Math.max(8, Math.round(r.left));
+      const topPx = Math.max(8, Math.round(r.top));
+      const widthPx = Math.max(200, Math.round(r.width));
+      dockEl.style.left = leftPx + 'px';
+      dockEl.style.top = topPx + 'px';
+      dockEl.style.width = widthPx + 'px';
+      dockEl.style.right = 'auto';
+      if (widthPx < 480) dockEl.setAttribute('data-narrow', '1');
+      else dockEl.removeAttribute('data-narrow');
+      if (widthPx < 360) dockEl.setAttribute('data-tiny', '1');
+      else dockEl.removeAttribute('data-tiny');
+
+      if (popoverEl) {
+        const popW = Math.min(396, Math.max(280, vw - 24));
+        const popLeft = Math.max(12, Math.min(vw - popW - 12, Math.round(leftPx + Math.max(0, (widthPx - popW) / 2))));
+        const bottomPx = Math.max(12, Math.round(vh - topPx + 6));
+        popoverEl.style.top = 'auto';
+        popoverEl.style.bottom = bottomPx + 'px';
+        popoverEl.style.left = popLeft + 'px';
+        popoverEl.style.right = 'auto';
+        popoverEl.style.maxHeight = Math.max(240, Math.round(topPx - 20)) + 'px';
+      }
+      return;
+    }
+
+    if (html) html.removeAttribute('data-agy-dock-pos');
+    dockEl.setAttribute('data-pos', 'topbar');
+    dockEl.removeAttribute('data-narrow');
+    dockEl.removeAttribute('data-tiny');
+    dockEl.style.left = 'auto';
+    dockEl.style.top = '11px';
+    dockEl.style.width = 'auto';
+
     let rightPx = 204;
     if (vw > 0 && typeof doc.querySelectorAll === 'function') {
       const btns = doc.querySelectorAll('button');
@@ -1671,7 +1847,14 @@ export function buildClientScript(options = {}) {
       if (minRightClusterX < vw) rightPx = Math.max(120, Math.round(vw - minRightClusterX + 8));
     }
     dockEl.style.right = rightPx + 'px';
-    if (popoverEl) popoverEl.style.right = Math.max(16, rightPx) + 'px';
+    if (popoverEl) {
+      popoverEl.setAttribute('data-pos', 'topbar');
+      popoverEl.style.top = '46px';
+      popoverEl.style.bottom = 'auto';
+      popoverEl.style.left = 'auto';
+      popoverEl.style.right = Math.max(16, rightPx) + 'px';
+      popoverEl.style.maxHeight = vh > 0 ? Math.max(260, vh - 64) + 'px' : '';
+    }
   }
 
   function mountUi() {
@@ -1691,6 +1874,8 @@ export function buildClientScript(options = {}) {
     style.setAttribute('data-agy-zh-ui', '1');
     style.textContent =
       '@keyframes agyPopIn{from{opacity:0;transform:translateY(-5px) scale(.985)}to{opacity:1;transform:none}}' +
+      '@keyframes agyPopUp{from{opacity:0;transform:translateY(5px) scale(.985)}to{opacity:1;transform:none}}' +
+      'html[data-agy-dock-pos="composer"] [data-testid="agent-input-box"]{padding-top:30px !important;}' +
       '#' + DOCK_ID + '[data-mode="dark"],#' + POPOVER_ID + '[data-mode="dark"],.agy-toast[data-mode="dark"]{' +
       '--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(13,18,30,0.97);--agy-card:rgba(30,41,59,0.68);--agy-sub:rgba(15,23,42,0.62);' +
       '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.2);--agy-acc:#38bdf8;' +
@@ -1702,12 +1887,17 @@ export function buildClientScript(options = {}) {
       '--agy-shadow:0 2px 10px rgba(15,23,42,0.08);--agy-pop-shadow:0 18px 44px rgba(15,23,42,0.15);' +
       '}' +
       '#' + DOCK_ID + '{' +
-      'position:fixed;top:11px;right:204px;z-index:2147483000;-webkit-app-region:no-drag;' +
+      'position:fixed;top:11px;right:204px;z-index:2147483000;-webkit-app-region:no-drag;box-sizing:border-box;' +
       'display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 6px;border-radius:999px;overflow:hidden;' +
       'border:1px solid var(--agy-line);background:var(--agy-bg);color:var(--agy-ink);' +
       'font:500 11.5px/1 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
       'backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:var(--agy-shadow);user-select:none;' +
       '}' +
+      '#' + DOCK_ID + '[data-pos="composer"]{height:26px;padding:0 7px;border-radius:10px;justify-content:flex-start;box-shadow:0 1px 6px rgba(15,23,42,0.06);}' +
+      '#' + DOCK_ID + '[data-pos="composer"] #' + METRICS_BTN_ID + '{flex:1;min-width:0;justify-content:flex-start;overflow:hidden;white-space:nowrap;}' +
+      '#' + DOCK_ID + '[data-narrow="1"] .agy-m-cache{display:none;}' +
+      '#' + DOCK_ID + '[data-tiny="1"] .agy-m-opt{display:none;}' +
+      '#' + POPOVER_ID + '[data-pos="composer"]{animation:agyPopUp .14s ease;overflow-y:auto;}' +
       '.agy-dock-prog{position:absolute;left:10px;right:10px;bottom:0;height:2px;border-radius:2px;background:rgba(148,163,184,0.14);pointer-events:none;overflow:hidden;}' +
       '.agy-dock-prog-fill{height:100%;width:0;border-radius:2px;transition:width .35s ease,background .35s ease;}' +
       '#' + PILL_ID + ',#' + METRICS_BTN_ID + '{' +
@@ -1857,6 +2047,7 @@ export function buildClientScript(options = {}) {
     mBtn.addEventListener('click', () => {
       popoverOpen = !popoverOpen;
       if (!popoverOpen) { editingAccId = null; confirmDeleteId = null; confirmCloudClear = false; }
+      positionDock();
       renderPopover();
       if (popoverOpen) pollSameOriginMetrics(true);
     });
@@ -1882,7 +2073,7 @@ export function buildClientScript(options = {}) {
     applyThemePrefs();
     syncPill();
     syncMetricsBar();
-    positionDockInTopbar();
+    positionDock();
   }
 
   function onKeyDown(ev) {
@@ -1934,11 +2125,18 @@ export function buildClientScript(options = {}) {
       else clearTimeout(rafId);
       rafId = 0;
     }
+    if (dockPosRafId) {
+      if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(dockPosRafId);
+      else clearTimeout(dockPosRafId);
+      dockPosRafId = 0;
+    }
     pendingNodes.clear();
     if (observer) { observer.disconnect(); observer = null; }
     if (hostThemeObserver) { hostThemeObserver.disconnect(); hostThemeObserver = null; }
+    if (dockResizeObserver) { dockResizeObserver.disconnect(); dockResizeObserver = null; }
+    observedComposerEl = null;
     win.removeEventListener?.('keydown', onKeyDown, true);
-    win.removeEventListener?.('resize', positionDockInTopbar);
+    win.removeEventListener?.('resize', scheduleDockPosition);
     doc.removeEventListener?.('click', onDocClickOutside, true);
     doc.removeEventListener?.('input', onComposerKeyInput, true);
     doc.removeEventListener?.('focusout', onComposerFocusOut, true);
@@ -1949,6 +2147,7 @@ export function buildClientScript(options = {}) {
       html.removeAttribute('data-agy-accent');
       html.removeAttribute('data-agy-eff-mode');
       html.removeAttribute('data-agy-clean-diff');
+      html.removeAttribute('data-agy-dock-pos');
     }
     if (doc.querySelectorAll) {
       const bars = doc.querySelectorAll('.agy-code-bar[data-agy-zh-ui="1"]');
@@ -1973,6 +2172,7 @@ export function buildClientScript(options = {}) {
       enabled,
       theme: prefs.theme,
       accent: prefs.accent,
+      dockPos: dockEl?.getAttribute?.('data-pos') || prefs.dockPos || 'composer',
       effectiveMode: resolveEffectiveMode(),
       cloudConfigured: Boolean(currentCloudStatus?.configured),
       cloudState: currentCloudStatus?.state || 'unconfigured',
@@ -2012,20 +2212,24 @@ export function buildClientScript(options = {}) {
   function boot() {
     if (disposed) return;
     installPassiveFetchTap();
+    repairStuckModelLabel();
     mountUi();
     startHostThemeWatcher();
     win.addEventListener?.('keydown', onKeyDown, true);
-    win.addEventListener?.('resize', positionDockInTopbar);
+    win.addEventListener?.('resize', scheduleDockPosition);
     doc.addEventListener?.('click', onDocClickOutside, true);
     doc.addEventListener?.('input', onComposerKeyInput, true);
     doc.addEventListener?.('focusout', onComposerFocusOut, true);
     if (enabled) { startObserver(); applyFullPass(); }
     enhanceCodeBlocks();
     metricsTimer = setInterval(() => {
-      positionDockInTopbar();
+      positionDock();
       pollSameOriginMetrics(false);
     }, 3500);
-    codeTimer = setInterval(enhanceCodeBlocks, 2500);
+    codeTimer = setInterval(() => {
+      positionDock();
+      enhanceCodeBlocks();
+    }, 1500);
   }
 
   if (doc.readyState === 'loading' && typeof doc.addEventListener === 'function') {

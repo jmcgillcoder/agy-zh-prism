@@ -163,27 +163,48 @@ export async function discoverCdpPort(explicitPort) {
   return null;
 }
 
+export function isAntigravityAppTarget(target) {
+  if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) {
+    return false;
+  }
+  const url = String(target.url || '').trim();
+  const urlLower = url.toLowerCase();
+  const title = String(target.title || '').trim();
+  if (!urlLower) return false;
+  if (
+    /^(?:devtools:\/\/|(?:data|about|chrome(?:-extension)?|edge|blob|plugin|agy-(?:mcp-app|browser-stream|favicon)):)/.test(
+      urlLower,
+    )
+  ) {
+    return false;
+  }
+  if (/^(?:untitled|launchpad)$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(urlLower)) {
+    return false;
+  }
+  if (/^(?:app|antigravity|vscode-file):\/\//.test(urlLower)) {
+    return true;
+  }
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(urlLower)) {
+    if (/\bantigravity\b/i.test(title)) return true;
+    if (!title && /\/c\/[0-9a-f-]{16,}(?:[?#]|$)/i.test(urlLower)) return true;
+    return false;
+  }
+  return false;
+}
+
 export async function listPageTargets(port) {
   const list = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2500);
   if (!Array.isArray(list)) return [];
+  return list.filter(isAntigravityAppTarget);
+}
+
+export async function listForeignWebTargets(port) {
+  const list = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2500);
+  if (!Array.isArray(list)) return [];
   return list.filter((target) => {
-    if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) {
-      return false;
-    }
-    const url = String(target.url || '').trim().toLowerCase();
-    const title = String(target.title || '').trim();
-    if (!url) return false;
-    if (
-      /^(?:devtools:\/\/|(?:data|about|chrome(?:-extension)?|edge|blob|plugin|agy-(?:mcp-app|browser-stream|favicon)):)/.test(
-        url,
-      )
-    ) {
-      return false;
-    }
-    if (/^(?:untitled|launchpad)$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(url)) {
-      return false;
-    }
-    return true;
+    if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
+    if (isAntigravityAppTarget(target)) return false;
+    return /^https?:\/\//i.test(String(target.url || '').trim());
   });
 }
 

@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CdpClient, discoverCdpPort, listPageTargets } from '../../src/cdp.mjs';
+import {
+  CdpClient,
+  discoverCdpPort,
+  listForeignWebTargets,
+  listPageTargets,
+} from '../../src/cdp.mjs';
 import { buildClientScript, RUNTIME_VERSION } from '../../src/client-runtime.mjs';
 import { extractCascadeIdFromUrl, fetchTelemetrySnapshot } from '../../src/telemetry.mjs';
 import {
@@ -32,6 +37,7 @@ const INITIAL_PKG_MTIME = (() => {
 const POLL_MS = 2000;
 const CLOUD_SYNC_INTERVAL_MS = 120000;
 const injectedTargets = new Set();
+const cleanedForeignIds = new Set();
 let stopping = false;
 let timer = null;
 let lastCloudSyncAt = 0;
@@ -104,6 +110,47 @@ async function processCloudActions(ledger, actions) {
   return forcePushStatus;
 }
 
+async function cleanupForeignWebTargets(port) {
+  let foreign = [];
+  try {
+    foreign = await listForeignWebTargets(port);
+  } catch {
+    return;
+  }
+  const liveIds = new Set(foreign.map((t) => t.id));
+  for (const id of cleanedForeignIds) {
+    if (!liveIds.has(id)) cleanedForeignIds.delete(id);
+  }
+  for (const target of foreign) {
+    if (cleanedForeignIds.has(target.id)) continue;
+    cleanedForeignIds.add(target.id);
+    const client = new CdpClient(target.webSocketDebuggerUrl);
+    try {
+      await client.connect();
+      const hasLegacy = await client.evaluate(
+        'Boolean(window.__AGY_ZH__ || window.__AGY_ZH_PERSIST_ID__)',
+      );
+      if (hasLegacy) {
+        await client.send('Page.enable');
+        const prevId = await client.evaluate('window.__AGY_ZH_PERSIST_ID__ || null');
+        if (typeof prevId === 'string' && prevId) {
+          try {
+            await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId });
+          } catch {}
+        }
+        await client.evaluate(`(() => {
+          try { window.__AGY_ZH__?.dispose?.(); } catch {}
+          delete window.__AGY_ZH_PERSIST_ID__;
+        })()`);
+      }
+    } catch {
+      // Ignore unreachable external webview
+    } finally {
+      client.close();
+    }
+  }
+}
+
 async function syncOnce() {
   if (stopping) return;
   if (hasDiskUpdate()) {
@@ -129,6 +176,8 @@ async function syncOnce() {
   for (const id of injectedTargets) {
     if (!activeIds.has(id)) injectedTargets.delete(id);
   }
+
+  await cleanupForeignWebTargets(found.port);
 
   const ledger = loadLedger();
   let ledgerDirty = false;

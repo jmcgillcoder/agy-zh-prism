@@ -6,6 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { translateText } from '../src/zh-dict.mjs';
 import { buildClientScript } from '../src/client-runtime.mjs';
+import { isAntigravityAppTarget } from '../src/cdp.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from '../src/themes.mjs';
 import { computePatchedArgs, computeRestoredArgs } from '../src/shortcut-win.mjs';
 import {
@@ -295,6 +296,14 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
     },
   };
 
+  // React dynamic text-node update guard: if host updates a translated node
+  // (e.g. "No Model Selected" -> "Gemini Neon"), toggle/dispose must NEVER clobber it back!
+  const modelSpan = doc.createElement('span');
+  modelSpan.setAttribute('data-testid', 'model-selector-trigger-label');
+  const modelText = doc.createTextNode('No Model Selected');
+  modelSpan.appendChild(modelText);
+  doc.body.appendChild(modelSpan);
+
   const script = buildClientScript({
     initialMetrics: sampleMetrics,
     initialCloudStatus: { configured: false, url: '', state: 'unconfigured', accountCount: 0 },
@@ -302,6 +311,9 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
   const res = vm.runInContext(script, sandbox);
 
   assert.equal(res.ok, true);
+  assert.equal(modelText.nodeValue, '未选择模型');
+  // Simulate React updating the same text node to the loaded model name
+  modelText.nodeValue = 'Gemini Neon';
   assert.equal(res.stats.lastTokPerSec, 115.9);
   assert.equal(res.stats.contextPct, 39.6);
   assert.equal(sandbox.__AGY_ZH__.getCloudStatus().configured, false);
@@ -331,16 +343,18 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
   assert.equal(pop.style.display, 'block');
   assert.ok(pop.childNodes.length >= 4);
 
-  // Toggle OFF -> 100% lossless restore
+  // Toggle OFF -> 100% lossless restore for untouched nodes, NEVER clobbers React-updated modelText
   pill.click();
   assert.equal(btnText.nodeValue, 'New Conversation');
   assert.equal(input.getAttribute('placeholder'), 'Ask anything...');
+  assert.equal(modelText.nodeValue, 'Gemini Neon');
   assert.equal(sandbox.__AGY_ZH__.isEnabled(), false);
 
-  // Toggle ON -> re-applies Chinese
+  // Toggle ON -> re-applies Chinese while keeping Gemini Neon intact
   pill.click();
   assert.equal(btnText.nodeValue, '新建会话');
   assert.equal(input.getAttribute('placeholder'), '随便问点什么...');
+  assert.equal(modelText.nodeValue, 'Gemini Neon');
 
   // Dispose -> restores text & removes dock, popover, theme style, and attributes
   sandbox.__AGY_ZH__.setTheme('obsidian');
@@ -351,12 +365,64 @@ test('client runtime translates UI, skips code blocks, and restores 100% lossles
   sandbox.__AGY_ZH__.dispose();
   assert.equal(btnText.nodeValue, 'New Conversation');
   assert.equal(input.getAttribute('placeholder'), 'Ask anything...');
+  assert.equal(modelText.nodeValue, 'Gemini Neon');
   assert.equal(doc.getElementById('agy-zh-dock-v1'), null);
   assert.equal(doc.getElementById('agy-zh-popover-v1'), null);
   assert.equal(doc.getElementById('agy-zh-style-v1'), null);
   assert.equal(doc.getElementById('agy-zh-theme-v1'), null);
   assert.equal(doc.documentElement.getAttribute('data-agy-theme'), null);
+  assert.equal(doc.documentElement.getAttribute('data-agy-dock-pos'), null);
   assert.equal(sandbox.__AGY_ZH__, undefined);
+});
+
+test('CDP target filter and client origin guard block built-in browser webviews like Google', () => {
+  assert.equal(
+    isAntigravityAppTarget({
+      type: 'page',
+      title: 'GitHub Project Summary Analysis - 临时目录 - Antigravity',
+      url: 'http://127.0.0.1:42854/c/9bca320a-68ae-4d26-9570-1c7e3660b1b7?project=1',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1232/devtools/page/1',
+    }),
+    true,
+  );
+  assert.equal(
+    isAntigravityAppTarget({
+      type: 'page',
+      title: 'Google',
+      url: 'https://www.google.com/?zx=1798515933964',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1232/devtools/page/2',
+    }),
+    false,
+  );
+  assert.equal(
+    isAntigravityAppTarget({
+      type: 'page',
+      title: 'My Vite App',
+      url: 'http://localhost:5173/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1232/devtools/page/3',
+    }),
+    false,
+  );
+  assert.equal(
+    isAntigravityAppTarget({
+      type: 'page',
+      title: 'data:text/html,...',
+      url: 'data:text/html,<html></html>',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1232/devtools/page/4',
+    }),
+    false,
+  );
+
+  // Foreign web origin self-abort guard inside injected runtime
+  const { doc, win } = createMockDom();
+  win.location = { protocol: 'https:', hostname: 'www.google.com', href: 'https://www.google.com/' };
+  const sandbox = { window: win, document: doc, globalThis: null, setTimeout, clearTimeout };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const res = vm.runInContext(buildClientScript(), sandbox);
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'foreign-origin');
+  assert.equal(doc.getElementById('agy-zh-dock-v1'), null);
 });
 
 test('optical theme presets generate clean CSS for all 4 palettes and accents', () => {

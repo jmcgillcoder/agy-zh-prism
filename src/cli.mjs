@@ -2,6 +2,7 @@ import {
   CdpClient,
   discoverCdpPort,
   isAntigravityProcessRunning,
+  listForeignWebTargets,
   listPageTargets,
 } from './cdp.mjs';
 import { buildClientScript, RUNTIME_VERSION } from './client-runtime.mjs';
@@ -81,12 +82,48 @@ async function runOnTargets(port, fn) {
   return results;
 }
 
+async function cleanupStrayForeignTargets(port) {
+  let foreign = [];
+  try {
+    foreign = await listForeignWebTargets(port);
+  } catch {
+    return;
+  }
+  for (const target of foreign) {
+    const client = new CdpClient(target.webSocketDebuggerUrl);
+    try {
+      await client.connect();
+      const hasLegacy = await client.evaluate(
+        'Boolean(window.__AGY_ZH__ || window.__AGY_ZH_PERSIST_ID__)',
+      );
+      if (!hasLegacy) continue;
+      await client.send('Page.enable');
+      const prevId = await client.evaluate('window.__AGY_ZH_PERSIST_ID__ || null');
+      if (typeof prevId === 'string' && prevId) {
+        try {
+          await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId });
+        } catch {}
+      }
+      await client.evaluate(`(() => {
+        try { window.__AGY_ZH__?.dispose?.(); } catch {}
+        delete window.__AGY_ZH_PERSIST_ID__;
+      })()`);
+    } catch {
+      // Ignore
+    } finally {
+      client.close();
+    }
+  }
+}
+
 async function cmdInject(explicitPort, { silent = false } = {}) {
   const found = await discoverCdpPort(explicitPort);
   if (!found) {
     if (!silent) printPortNotFoundGuide();
     return { ok: false, injectedCount: 0 };
   }
+
+  await cleanupStrayForeignTargets(found.port);
 
   const ledger = loadLedger();
   const results = await runOnTargets(found.port, async (client, target) => {
@@ -161,6 +198,7 @@ async function cmdRemove(explicitPort) {
     return;
   }
 
+  await cleanupStrayForeignTargets(found.port);
   const results = await runOnTargets(found.port, async (client) => {
     await client.send('Page.enable');
     const prevId = await client.evaluate('window.__AGY_ZH_PERSIST_ID__ || null');
