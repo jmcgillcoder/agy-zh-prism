@@ -144,3 +144,4 @@ npm test                 # 运行测试
 - 界面主题思路、底栏信息条布局与部分中文词条来自 [RMvdesi/obsidian-prism](https://github.com/RMvdesi/obsidian-prism)（GPL-3.0-only）和 [yiheng8023/antigravity-chinese](https://github.com/yiheng8023/antigravity-chinese)（MIT）。
 - 本项目以不修改 `app.asar` 的原生插件方式重新实现，专注中文体验，并独立开发了多账号额度追踪、Token 统计和自建 Cloudflare 云端看板。
 - 许可协议：[GPL-3.0-only](./LICENSE)，完整署名见 [NOTICE](./NOTICE)。
+- 友情链接：[Linux Do 开源社区](https://linux.do)
