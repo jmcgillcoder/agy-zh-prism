@@ -1,7 +1,7 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.8.3';
+export const RUNTIME_VERSION = '0.9.0';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
@@ -176,7 +176,8 @@ export function buildClientScript(options = {}) {
   let ledgerSort = 'usable';
   let ledgerGroup = '';
   let ledgerSearch = '';
-  let ledgerCompact = false;
+  let ledgerSearchOpen = false;
+  let ledgerExpandAll = false;
   let expandedAccId = null;
   let upcomingOpen = false;
   let editingAccId = null;
@@ -192,7 +193,7 @@ export function buildClientScript(options = {}) {
   let accTickCounter = 0;
   try {
     hideEmails = win.localStorage?.getItem?.('agy_zh_hide_email_v1') === '1';
-    ledgerCompact = win.localStorage?.getItem?.('agy_zh_acc_compact_v1') === '1';
+    ledgerExpandAll = win.localStorage?.getItem?.('agy_zh_acc_expand_v1') === '1';
     const savedSort = win.localStorage?.getItem?.('agy_zh_acc_sort_v1');
     if (savedSort === 'usable' || savedSort === 'reset' || savedSort === 'tokens') ledgerSort = savedSort;
   } catch {}
@@ -281,6 +282,8 @@ export function buildClientScript(options = {}) {
     if (!toastEl) {
       toastEl = mk('div', 'agy-toast');
       toastEl.id = 'agy-zh-toast-v1';
+      toastEl.setAttribute('role', 'status');
+      toastEl.setAttribute('aria-live', 'polite');
       doc.body.appendChild(toastEl);
     }
     toastEl.setAttribute('data-mode', resolveEffectiveMode());
@@ -289,7 +292,7 @@ export function buildClientScript(options = {}) {
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (toastEl) toastEl.className = 'agy-toast';
-    }, 2000);
+    }, 2200);
   }
 
   function copyText(text, label) {
@@ -1098,7 +1101,7 @@ export function buildClientScript(options = {}) {
       return;
     }
 
-    // 1. Summary KPI strip (Ready pools, Total tokens, 24h upcoming resets)
+    // 1. Compact 1-line summary bar (replaces 72px 3-box KPI block -> content-first noise reduction)
     let gemReady = 0, clReady = 0, sumTok = 0, sumCalls = 0;
     for (let i = 0; i < rawList.length; i += 1) {
       const a = rawList[i];
@@ -1112,26 +1115,27 @@ export function buildClientScript(options = {}) {
     }
     const upcoming = collectUpcomingLocal(rawList, nowMs);
 
-    const kpiStrip = mk('div', 'agy-acc-kpis');
-    const mkKpi = (lbl, val, sub, onClick) => {
-      const box = mk('div', 'agy-acc-kpi' + (onClick ? ' is-click' : ''));
-      box.appendChild(mk('div', 'agy-ak-k', lbl));
-      box.appendChild(mk('div', 'agy-ak-v', val));
-      if (sub) box.appendChild(mk('div', 'agy-ak-s', sub));
-      if (onClick) box.addEventListener('click', onClick);
-      return box;
-    };
-    kpiStrip.appendChild(mkKpi('满血可用 (>=80%)', 'G ' + gemReady + '/' + rawList.length + ' · C ' + clReady + '/' + rawList.length, '共 ' + rawList.length + ' 个账号'));
-    kpiStrip.appendChild(mkKpi('去重总用量', sumTok > 0 ? fmtTokens(sumTok) : '待记录', sumCalls > 0 ? sumCalls + ' 次调用' : '自动增量汇总'));
-    kpiStrip.appendChild(
-      mkKpi(
-        '24h 恢复 ' + (upcoming.length > 0 ? (upcomingOpen ? '▾' : '▸') : ''),
-        upcoming.length + ' 项',
-        upcoming.length > 0 ? fmtResetClock(upcoming[0].resetTime) + ' 最近' : '暂无待恢复',
-        upcoming.length > 0 ? () => { upcomingOpen = !upcomingOpen; renderPopover(); } : null,
-      ),
-    );
-    container.appendChild(kpiStrip);
+    const sumBar = mk('div', 'agy-sum-bar');
+    const sumL = mk('div', 'agy-sum-stats');
+    sumL.appendChild(mk('span', 'agy-sum-chip', '满血 G ' + gemReady + '/' + rawList.length + ' · C ' + clReady + '/' + rawList.length));
+    if (sumTok > 0) {
+      const tokChip = mk('span', 'agy-sum-chip is-tok', '总计 ' + fmtTokens(sumTok));
+      tokChip.title = '去重累计 ' + sumCalls + ' 次调用';
+      sumL.appendChild(tokChip);
+    }
+    sumBar.appendChild(sumL);
+
+    if (upcoming.length > 0) {
+      const upBtn = mk('button', 'agy-sum-up' + (upcomingOpen ? ' is-on' : ''), '恢复 (' + upcoming.length + ') ' + (upcomingOpen ? '▴' : '▾'));
+      upBtn.type = 'button';
+      upBtn.setAttribute('aria-expanded', upcomingOpen ? 'true' : 'false');
+      upBtn.title = '最近：' + fmtResetClock(upcoming[0].resetTime) + ' (' + fmtResetEta(upcoming[0].resetTime) + ')';
+      upBtn.addEventListener('click', () => { upcomingOpen = !upcomingOpen; renderPopover(); });
+      sumBar.appendChild(upBtn);
+    } else {
+      sumBar.appendChild(mk('span', 'agy-sum-dim', '24h 无待恢复'));
+    }
+    container.appendChild(sumBar);
 
     if (upcomingOpen && upcoming.length > 0) {
       const upBox = mk('div', 'agy-acc-up');
@@ -1140,13 +1144,13 @@ export function buildClientScript(options = {}) {
         const r = mk('div', 'agy-p-row agy-acc-up-row');
         const m = hideEmails ? maskEmailLocal(it.email) : it.email;
         r.appendChild(mk('span', 'agy-acc-up-l', m + ' · ' + it.groupLabel + ' ' + it.winLabel));
-        r.appendChild(mk('span', 'agy-acc-up-r', fmtResetClock(it.resetTime) + ' (' + fmtResetEta(it.resetTime) + ')'));
+        r.appendChild(mk('span', 'agy-acc-up-r', fmtResetClock(it.resetTime) + ' · ' + fmtResetEta(it.resetTime)));
         upBox.appendChild(r);
       }
       container.appendChild(upBox);
     }
 
-    // 2. Smart recommendation banner (purely by highest usable quota, never fooled by pinned 0% account)
+    // 2. Smart recommendation strip (strictly by highest usable quota, never fooled by pinned 0%)
     const byUsable = pickBestAccountsLocal(rawList, ledgerFocus, nowMs);
     const best = byUsable[0];
     if (best) {
@@ -1161,28 +1165,24 @@ export function buildClientScript(options = {}) {
         if (sc.cl >= 0) p.push('C ' + Math.round(sc.cl) + '%');
         return p.join(' / ');
       };
-      const bestBox = mk('div', 'agy-acc-best' + (!isCurBest && curSc && curSc.primary < 35 && bestSc.primary >= 60 ? ' is-switch' : ''));
-      if (isCurBest) {
-        bestBox.title = '当前账号已是最优可用，点击复制邮箱';
-        bestBox.appendChild(mk('span', 'agy-best-pill', '当前最优'));
-        bestBox.appendChild(mk('span', 'agy-best-txt', bestName + ' · ' + fmtPair(bestSc)));
-        bestBox.addEventListener('click', () => copyText(best.email));
-      } else {
-        bestBox.title = '点击复制推荐切换账号邮箱';
-        bestBox.appendChild(mk('span', 'agy-best-pill', curSc && curSc.primary < 40 ? '建议切号' : '最优可用'));
-        bestBox.appendChild(mk('span', 'agy-best-txt', bestName + ' · ' + fmtPair(bestSc)));
-        bestBox.appendChild(mk('span', 'agy-best-copy', '复制'));
-        bestBox.addEventListener('click', () => copyText(best.email));
-      }
-      container.appendChild(bestBox);
+      const bestBtn = mk('button', 'agy-acc-best' + (!isCurBest && curSc && curSc.primary < 35 && bestSc.primary >= 60 ? ' is-switch' : ''));
+      bestBtn.type = 'button';
+      bestBtn.setAttribute('aria-label', '复制推荐账号邮箱 ' + best.email);
+      const pillLabel = isCurBest ? '当前最优' : (curSc && curSc.primary < 40 ? '建议切号' : '最优可用');
+      bestBtn.appendChild(mk('span', 'agy-best-pill', pillLabel));
+      bestBtn.appendChild(mk('span', 'agy-best-txt', bestName + ' · ' + fmtPair(bestSc)));
+      bestBtn.appendChild(mk('span', 'agy-best-copy', '复制'));
+      bestBtn.addEventListener('click', () => copyText(best.email));
+      container.appendChild(bestBtn);
     }
 
-    // 3. Focus, sort, view density & privacy toolbar
+    // 3. Unified compact toolbar (focus + sort + expand/collapse + privacy + on-demand search)
     const bar = mk('div', 'agy-acc-bar');
-    const pills = mk('div', 'agy-acc-pills');
+    const pills = mk('div', 'agy-acc-seg');
     for (const [key, lbl] of [['all', '综合'], ['gemini', 'Gemini'], ['claude_gpt', 'Claude']]) {
-      const b = mk('button', 'agy-acc-pill' + (ledgerFocus === key ? ' is-on' : ''), lbl);
+      const b = mk('button', 'agy-seg-btn' + (ledgerFocus === key ? ' is-on' : ''), lbl);
       b.type = 'button';
+      b.setAttribute('aria-pressed', ledgerFocus === key ? 'true' : 'false');
       b.addEventListener('click', () => { ledgerFocus = key; renderPopover(); });
       pills.appendChild(b);
     }
@@ -1191,36 +1191,50 @@ export function buildClientScript(options = {}) {
     const sortOrder = ['usable', 'reset', 'tokens'];
     const sortBtn = mk('button', 'agy-acc-pill' + (ledgerSort !== 'usable' ? ' is-on' : ''), sortLabels[ledgerSort] || '可用↓');
     sortBtn.type = 'button';
-    sortBtn.title = '点击切换排序：按可用额度 / 按最快恢复 / 按 Token 用量';
+    sortBtn.title = '切换排序：按可用 / 按最快恢复 / 按 Token 用量';
     sortBtn.addEventListener('click', () => {
       ledgerSort = sortOrder[(sortOrder.indexOf(ledgerSort) + 1) % sortOrder.length];
       try { win.localStorage?.setItem?.('agy_zh_acc_sort_v1', ledgerSort); } catch {}
       renderPopover();
     });
-    const cmpBtn = mk('button', 'agy-acc-pill' + (ledgerCompact ? ' is-on' : ''), ledgerCompact ? '详情' : '精简');
-    cmpBtn.type = 'button';
-    cmpBtn.title = '切换精简列表 / 完整卡片视图';
-    cmpBtn.addEventListener('click', () => {
-      ledgerCompact = !ledgerCompact;
+    const expBtn = mk('button', 'agy-acc-pill' + (ledgerExpandAll ? ' is-on' : ''), ledgerExpandAll ? '收拢' : '展开');
+    expBtn.type = 'button';
+    expBtn.setAttribute('aria-pressed', ledgerExpandAll ? 'true' : 'false');
+    expBtn.title = ledgerExpandAll ? '切换为一屏多览摘要卡' : '展开所有账号完整双池条与 Token 明细';
+    expBtn.addEventListener('click', () => {
+      ledgerExpandAll = !ledgerExpandAll;
       expandedAccId = null;
-      try { win.localStorage?.setItem?.('agy_zh_acc_compact_v1', ledgerCompact ? '1' : '0'); } catch {}
+      try { win.localStorage?.setItem?.('agy_zh_acc_expand_v1', ledgerExpandAll ? '1' : '0'); } catch {}
       renderPopover();
     });
     const maskBtn = mk('button', 'agy-acc-pill' + (hideEmails ? ' is-on' : ''), hideEmails ? '已隐' : '隐邮');
     maskBtn.type = 'button';
+    maskBtn.setAttribute('aria-pressed', hideEmails ? 'true' : 'false');
     maskBtn.addEventListener('click', () => {
       hideEmails = !hideEmails;
       try { win.localStorage?.setItem?.('agy_zh_hide_email_v1', hideEmails ? '1' : '0'); } catch {}
       renderPopover();
     });
     tools.appendChild(sortBtn);
-    tools.appendChild(cmpBtn);
+    tools.appendChild(expBtn);
     tools.appendChild(maskBtn);
+    if (rawList.length >= 3) {
+      const srchBtn = mk('button', 'agy-acc-pill' + (ledgerSearchOpen || ledgerSearch ? ' is-on' : ''), '搜');
+      srchBtn.type = 'button';
+      srchBtn.setAttribute('aria-expanded', ledgerSearchOpen || ledgerSearch ? 'true' : 'false');
+      srchBtn.title = '筛选邮箱、分组或备注';
+      srchBtn.addEventListener('click', () => {
+        ledgerSearchOpen = !ledgerSearchOpen;
+        if (!ledgerSearchOpen) ledgerSearch = '';
+        renderPopover();
+      });
+      tools.appendChild(srchBtn);
+    }
     bar.appendChild(pills);
     bar.appendChild(tools);
     container.appendChild(bar);
 
-    // 4. Group filter chips (auto-shown when groups exist)
+    // 4. Group filter chips (only when groups exist)
     const allGroups = [...new Set(rawList.map((a) => a.groupName).filter(Boolean))].sort();
     if (ledgerGroup && ledgerGroup !== '__none' && !allGroups.includes(ledgerGroup)) ledgerGroup = '';
     if (allGroups.length > 0) {
@@ -1228,6 +1242,7 @@ export function buildClientScript(options = {}) {
       const addG = (val, lbl) => {
         const gb = mk('button', 'agy-acc-pill agy-grp-pill' + (ledgerGroup === val ? ' is-on' : ''), lbl);
         gb.type = 'button';
+        gb.setAttribute('aria-pressed', ledgerGroup === val ? 'true' : 'false');
         gb.addEventListener('click', () => { ledgerGroup = val; renderPopover(); });
         gBar.appendChild(gb);
       };
@@ -1237,12 +1252,13 @@ export function buildClientScript(options = {}) {
       container.appendChild(gBar);
     }
 
-    if (rawList.length >= 4) {
+    if (ledgerSearchOpen || ledgerSearch || rawList.length >= 8) {
       const sInput = doc.createElement('input');
       sInput.type = 'search';
       sInput.className = 'agy-in agy-in-sm';
       sInput.setAttribute('data-agy-zh-ui', '1');
-      sInput.placeholder = '筛选邮箱、分组或备注…';
+      sInput.setAttribute('aria-label', '筛选账号');
+      sInput.placeholder = '输入邮箱、分组或备注筛选…';
       sInput.value = ledgerSearch;
       sInput.addEventListener('input', () => {
         ledgerSearch = sInput.value.trim();
@@ -1254,6 +1270,24 @@ export function buildClientScript(options = {}) {
     const listHolder = mk('div', 'agy-acc-list');
     renderAccountCardsList(listHolder, rawList, activeId, nowMs, allGroups);
     container.appendChild(listHolder);
+  }
+
+  function fmtBucketInlineLabel(bucket, derived) {
+    if (!derived || derived.state === 'missing') return { text: '--', cls: '', tip: '' };
+    if (derived.state === 'recovered') {
+      return { text: '100% 恢复', cls: 'agy-acc-rec', tip: '原记录 ' + derived.recordedPct + '%，已过预计重置时刻' };
+    }
+    if (derived.state === 'full' || (derived.effectivePct ?? 0) >= 99.9) {
+      return { text: '100%', cls: '', tip: '满额可用' };
+    }
+    if (derived.state === 'active' && derived.resetAtMs && bucket?.resetTime) {
+      return {
+        text: derived.recordedPct + '% · ' + fmtResetClock(bucket.resetTime),
+        cls: derived.recordedPct <= 15 ? 'is-bad' : derived.recordedPct <= 40 ? 'is-warn' : '',
+        tip: '预计 ' + fmtResetEta(bucket.resetTime) + '重置',
+      };
+    }
+    return { text: (derived.effectivePct ?? 0) + '%', cls: '', tip: '' };
   }
 
   function renderAccountCardsList(listEl, rawList, activeId, nowMs, allGroups = []) {
@@ -1277,25 +1311,30 @@ export function buildClientScript(options = {}) {
       const acc = sorted[i];
       const isCur = Boolean(activeId && acc.id === activeId);
       const isEditing = editingAccId === acc.id;
-      const isExpanded = !ledgerCompact || expandedAccId === acc.id || isEditing;
+      const isDetailed = ledgerExpandAll || expandedAccId === acc.id || isEditing;
       const health = accountHealthLocal(acc, ledgerFocus, nowMs);
-      const sc = accountScoreLocal(acc, ledgerFocus, nowMs);
-      const card = mk('div', 'agy-acc-card' + (isCur ? ' is-cur' : '') + (acc.pinned ? ' is-pin' : '') + (!isExpanded ? ' is-cmp' : ''));
+      const card = mk('article', 'agy-acc-card' + (isCur ? ' is-cur' : '') + (acc.pinned ? ' is-pin' : '') + (isDetailed ? ' is-open' : ''));
 
-      const top = mk('div', 'agy-p-row');
+      // Header row: clear identity + quiet hover/focus-revealed actions
+      const top = mk('div', 'agy-p-row agy-acc-hd');
       const left = mk('div', 'agy-acc-id');
+      if (isCur) left.appendChild(mk('span', 'agy-cur-dot'));
       if (isCur) left.appendChild(mk('span', 'agy-p-tag', '当前'));
       if (acc.pinned) left.appendChild(mk('span', 'agy-acc-pin-tag', '顶'));
       if (acc.groupName) left.appendChild(mk('span', 'agy-acc-grp-tag', acc.groupName));
-      const mailEl = mk('span', 'agy-acc-mail', hideEmails ? maskEmailLocal(acc.email) : acc.email);
-      mailEl.title = '点击复制完整邮箱';
-      mailEl.addEventListener('click', (ev) => { ev?.stopPropagation?.(); copyText(acc.email); });
-      left.appendChild(mailEl);
+      const mailBtn = mk('button', 'agy-acc-mail', hideEmails ? maskEmailLocal(acc.email) : acc.email);
+      mailBtn.type = 'button';
+      mailBtn.title = '点击复制完整邮箱';
+      mailBtn.setAttribute('aria-label', '复制邮箱 ' + acc.email);
+      mailBtn.addEventListener('click', (ev) => { ev?.stopPropagation?.(); copyText(acc.email); });
+      left.appendChild(mailBtn);
       left.appendChild(mk('span', 'agy-hbadge ' + health.cls, health.label));
 
       const ops = mk('div', 'agy-acc-ops');
-      const pinBtn = mk('button', 'agy-mini-btn' + (acc.pinned ? ' is-pin-on' : ''), acc.pinned ? '取消顶' : '顶');
+      const pinBtn = mk('button', 'agy-mini-btn' + (acc.pinned ? ' is-pin-on' : ''), '顶');
       pinBtn.type = 'button';
+      pinBtn.setAttribute('aria-pressed', acc.pinned ? 'true' : 'false');
+      pinBtn.setAttribute('aria-label', (acc.pinned ? '取消置顶 ' : '置顶 ') + acc.email);
       pinBtn.title = acc.pinned ? '取消置顶' : '置顶此账号';
       pinBtn.addEventListener('click', (ev) => {
         ev?.stopPropagation?.();
@@ -1304,6 +1343,7 @@ export function buildClientScript(options = {}) {
 
       const editBtn = mk('button', 'agy-mini-btn' + (isEditing ? ' is-on' : ''), isEditing ? '收起' : '编辑');
       editBtn.type = 'button';
+      editBtn.setAttribute('aria-label', '编辑 ' + acc.email);
       editBtn.addEventListener('click', (ev) => {
         ev?.stopPropagation?.();
         if (editingAccId === acc.id) {
@@ -1319,6 +1359,7 @@ export function buildClientScript(options = {}) {
       const isConfirmDel = confirmDeleteId === acc.id && Date.now() - confirmDeleteAt < 3500;
       const delBtn = mk('button', 'agy-mini-btn agy-mini-del' + (isConfirmDel ? ' is-danger' : ''), isConfirmDel ? '确认?' : '删');
       delBtn.type = 'button';
+      delBtn.setAttribute('aria-label', '删除 ' + acc.email);
       delBtn.addEventListener('click', (ev) => {
         ev?.stopPropagation?.();
         if (confirmDeleteId === acc.id && Date.now() - confirmDeleteAt < 3500) {
@@ -1340,26 +1381,6 @@ export function buildClientScript(options = {}) {
       top.appendChild(ops);
       card.appendChild(top);
 
-      if (!isExpanded) {
-        const cmpRow = mk('div', 'agy-cmp-row');
-        const gPill = mk('span', 'agy-cmp-pill', 'G ' + (sc.gem >= 0 ? Math.round(sc.gem) + '%' : '--'));
-        const cPill = mk('span', 'agy-cmp-pill', 'C ' + (sc.cl >= 0 ? Math.round(sc.cl) + '%' : '--'));
-        cmpRow.appendChild(gPill);
-        cmpRow.appendChild(cPill);
-        if (acc.tokenStats?.totalTokens > 0) {
-          cmpRow.appendChild(mk('span', 'agy-cmp-tok', fmtTokens(acc.tokenStats.totalTokens)));
-        }
-        const nr = nextResetMsLocal(acc, nowMs);
-        if (Number.isFinite(nr)) {
-          cmpRow.appendChild(mk('span', 'agy-cmp-eta', '恢复 ' + fmtResetClock(new Date(nr).toISOString())));
-        }
-        cmpRow.appendChild(mk('span', 'agy-cmp-more', '展开 ▾'));
-        card.appendChild(cmpRow);
-        card.addEventListener('click', () => { expandedAccId = acc.id; renderPopover(); });
-        listEl.appendChild(card);
-        continue;
-      }
-
       if (isEditing) {
         const form = mk('div', 'agy-edit-box');
         const submitEdit = () => {
@@ -1370,12 +1391,13 @@ export function buildClientScript(options = {}) {
         };
         const onEditKey = (ev) => {
           if (ev?.key === 'Enter') { ev.preventDefault?.(); submitEdit(); }
-          else if (ev?.key === 'Escape') { ev.preventDefault?.(); editingAccId = null; renderPopover(); }
+          else if (ev?.key === 'Escape') { ev.preventDefault?.(); ev.stopPropagation?.(); editingAccId = null; renderPopover(); }
         };
         const gIn = doc.createElement('input');
         gIn.type = 'text';
         gIn.className = 'agy-in agy-in-sm';
         gIn.setAttribute('data-agy-zh-ui', '1');
+        gIn.setAttribute('aria-label', '账号分组');
         gIn.placeholder = '分组（如：主力 / 备用，Enter 保存）';
         gIn.maxLength = 30;
         gIn.value = editDraft.groupName;
@@ -1398,6 +1420,7 @@ export function buildClientScript(options = {}) {
         nIn.type = 'text';
         nIn.className = 'agy-in agy-in-sm';
         nIn.setAttribute('data-agy-zh-ui', '1');
+        nIn.setAttribute('aria-label', '账号备注');
         nIn.placeholder = '备注说明（最多 60 字，Enter 保存）';
         nIn.maxLength = 60;
         nIn.value = editDraft.note;
@@ -1431,56 +1454,104 @@ export function buildClientScript(options = {}) {
         card.appendChild(form);
       }
 
-      // Vertical stacked Gemini / Claude & GPT with sleek inline progress bars (compact height, easy scan)
-      const stack = mk('div', 'agy-acc-stack');
-      for (const [famId, dotColor] of [['gemini', '#38bdf8'], ['claude_gpt', '#a855f7']]) {
-        const g = (acc.groups || []).find((x) => x.id === famId);
-        if (!g) continue;
-        const col = mk('div', 'agy-acc-col');
-        const famHead = mk('div', 'agy-p-row');
-        const famL = mk('div', 'agy-fam-l');
-        const fdot = mk('span', 'agy-fdot');
-        fdot.style.background = dotColor;
-        famL.appendChild(fdot);
-        famL.appendChild(mk('span', 'agy-acc-fam', g.label));
-        const uVal = familyUsableLocal(g, acc.observedAt, nowMs);
-        famHead.appendChild(famL);
-        if (uVal >= 0) famHead.appendChild(mk('span', 'agy-p-blbl', '可用 ' + Math.round(uVal) + '%'));
-        col.appendChild(famHead);
+      if (!isDetailed) {
+        // Default ultra-clean borderless 2-row dual-pool summary (Gemini on top, Claude/GPT below — ~92px card height!)
+        const matrix = mk('div', 'agy-q-matrix');
+        for (const [famId, shortLbl, dotColor] of [['gemini', 'Gemini', '#38bdf8'], ['claude_gpt', 'Claude', '#a855f7']]) {
+          const g = (acc.groups || []).find((x) => x.id === famId);
+          if (!g) continue;
+          const d5 = deriveBucketLocal(g.fiveHour, acc.observedAt, nowMs);
+          const dw = deriveBucketLocal(g.weekly, acc.observedAt, nowMs);
+          const row = mk('div', 'agy-qm-row');
+          const fam = mk('span', 'agy-qm-fam');
+          const dot = mk('span', 'agy-fdot');
+          dot.style.background = dotColor;
+          fam.appendChild(dot);
+          fam.appendChild(mk('span', '', shortLbl));
+          row.appendChild(fam);
 
-        for (const [wk, wlbl] of [['fiveHour', '5H'], ['weekly', '周']]) {
-          const d = deriveBucketLocal(g[wk], acc.observedAt, nowMs);
-          if (d.state === 'missing') continue;
-          const iRow = mk('div', 'agy-w-inline');
-          iRow.appendChild(mk('span', 'agy-w-k', wlbl));
-          const barEl = mk('div', 'agy-p-bar agy-w-bar');
+          const p5 = d5.effectivePct ?? 0;
+          const barEl = mk('div', 'agy-p-bar agy-qm-bar');
           const fill = mk('div', 'agy-p-fill');
-          fill.style.width = Math.max(0, Math.min(100, d.effectivePct ?? 0)) + '%';
+          fill.style.width = Math.max(0, Math.min(100, p5)) + '%';
           fill.style.background =
-            d.state === 'recovered' ? '#34d399'
-              : (d.effectivePct ?? 0) <= 15 ? '#ef4444'
-              : (d.effectivePct ?? 0) <= 40 ? '#f59e0b' : '#22c55e';
+            d5.state === 'recovered' ? '#10b981'
+              : p5 <= 15 ? '#ef4444'
+              : p5 <= 40 ? '#f59e0b' : '#22c55e';
           barEl.appendChild(fill);
-          iRow.appendChild(barEl);
-          let txt = (d.effectivePct ?? 0) + '%';
-          let vCls = 'agy-w-v';
-          if (d.state === 'recovered') {
-            txt = '100% 恢复';
-            vCls = 'agy-w-v agy-acc-rec';
-          } else if (d.state === 'full') {
-            txt = '100% 满额';
-          } else if (d.state === 'active' && d.resetAtMs) {
-            txt = d.recordedPct + '% · ' + fmtResetClock(g[wk].resetTime);
-          }
-          const valSpan = mk('span', vCls, txt);
-          if (d.state === 'recovered') valSpan.title = '原记录 ' + d.recordedPct + '%，已过预计重置时间';
-          else if (d.state === 'active' && d.resetAtMs) valSpan.title = '预计 ' + fmtResetEta(g[wk].resetTime) + '重置';
-          iRow.appendChild(valSpan);
-          col.appendChild(iRow);
+          row.appendChild(barEl);
+
+          const f5 = fmtBucketInlineLabel(g.fiveHour, d5);
+          const s5 = mk('span', 'agy-qm-v5 ' + f5.cls, '5H ' + f5.text);
+          if (f5.tip) s5.title = f5.tip;
+          row.appendChild(s5);
+
+          const fw = fmtBucketInlineLabel(g.weekly, dw);
+          const sw = mk('span', 'agy-qm-vw ' + fw.cls, '周 ' + (dw.effectivePct != null ? Math.round(dw.effectivePct) + '%' : '--'));
+          if (fw.tip) sw.title = '周限：' + fw.text + (fw.tip ? ' (' + fw.tip + ')' : '');
+          row.appendChild(sw);
+
+          matrix.appendChild(row);
         }
-        stack.appendChild(col);
+        card.appendChild(matrix);
+      } else {
+        // Expanded detailed view: separate 5H & 周 bars with exact clock/ETA + 4-column Token grid (NO heavy nested borders!)
+        const stack = mk('div', 'agy-acc-stack');
+        for (const [famId, dotColor] of [['gemini', '#38bdf8'], ['claude_gpt', '#a855f7']]) {
+          const g = (acc.groups || []).find((x) => x.id === famId);
+          if (!g) continue;
+          const col = mk('div', 'agy-acc-col');
+          const famHead = mk('div', 'agy-p-row');
+          const famL = mk('div', 'agy-fam-l');
+          const fdot = mk('span', 'agy-fdot');
+          fdot.style.background = dotColor;
+          famL.appendChild(fdot);
+          famL.appendChild(mk('span', 'agy-acc-fam', g.label));
+          const uVal = familyUsableLocal(g, acc.observedAt, nowMs);
+          famHead.appendChild(famL);
+          if (uVal >= 0) famHead.appendChild(mk('span', 'agy-p-blbl', '瓶颈 ' + Math.round(uVal) + '%'));
+          col.appendChild(famHead);
+
+          for (const [wk, wlbl] of [['fiveHour', '5H'], ['weekly', '周']]) {
+            const d = deriveBucketLocal(g[wk], acc.observedAt, nowMs);
+            if (d.state === 'missing') continue;
+            const iRow = mk('div', 'agy-w-inline');
+            iRow.appendChild(mk('span', 'agy-w-k', wlbl));
+            const barEl = mk('div', 'agy-p-bar agy-w-bar');
+            const fill = mk('div', 'agy-p-fill');
+            fill.style.width = Math.max(0, Math.min(100, d.effectivePct ?? 0)) + '%';
+            fill.style.background =
+              d.state === 'recovered' ? '#10b981'
+                : (d.effectivePct ?? 0) <= 15 ? '#ef4444'
+                : (d.effectivePct ?? 0) <= 40 ? '#f59e0b' : '#22c55e';
+            barEl.appendChild(fill);
+            iRow.appendChild(barEl);
+            const fmt = fmtBucketInlineLabel(g[wk], d);
+            const valSpan = mk('span', 'agy-w-v ' + fmt.cls, fmt.text);
+            if (fmt.tip) valSpan.title = fmt.tip;
+            iRow.appendChild(valSpan);
+            col.appendChild(iRow);
+          }
+          stack.appendChild(col);
+        }
+        card.appendChild(stack);
+
+        if (acc.tokenStats && acc.tokenStats.totalTokens > 0) {
+          const ts = acc.tokenStats;
+          const tGrid = mk('div', 'agy-acc-tgrid');
+          const addCell = (k, v, cls) => {
+            const cell = mk('div', 'agy-tcell');
+            cell.appendChild(mk('span', 'agy-tk', k));
+            cell.appendChild(mk('span', 'agy-tv ' + (cls || ''), v));
+            tGrid.appendChild(cell);
+          };
+          addCell('总计 (' + (ts.calls || 0) + '次)', fmtTokens(ts.totalTokens), '');
+          addCell('输出', fmtTokens(ts.outputTokens || 0), '');
+          addCell('缓存命中', ts.avgCacheHitRate != null ? ts.avgCacheHitRate + '%' : '--', 'agy-m-cache');
+          addCell('均速', ts.avgTokPerSec != null ? ts.avgTokPerSec + ' t/s' : '--', 'agy-m-spd');
+          card.appendChild(tGrid);
+        }
       }
-      card.appendChild(stack);
 
       const footLine = mk('div', 'agy-p-row agy-acc-foot');
       const leftMeta = [];
@@ -1488,19 +1559,26 @@ export function buildClientScript(options = {}) {
       leftMeta.push(isCur ? '当前在线' : fmtAge(acc.observedAt));
       if (acc.note) leftMeta.push(acc.note);
       footLine.appendChild(mk('span', 'agy-acc-meta', leftMeta.join(' · ')));
-      if (acc.tokenStats && acc.tokenStats.totalTokens > 0) {
+
+      const footR = mk('div', 'agy-acc-fr');
+      if (!isDetailed && acc.tokenStats && acc.tokenStats.totalTokens > 0) {
         const ts = acc.tokenStats;
-        const tStr = fmtTokens(ts.totalTokens) + (ts.avgTokPerSec != null ? ' · ' + ts.avgTokPerSec + ' t/s' : '');
-        const tokSpan = mk('span', 'agy-acc-tok', tStr);
-        tokSpan.title = '请求 ' + (ts.calls || 0) + ' 次 · 输出 ' + fmtTokens(ts.outputTokens || 0) + (ts.avgCacheHitRate != null ? ' · 缓存 ' + ts.avgCacheHitRate + '%' : '');
-        footLine.appendChild(tokSpan);
+        const tokSpan = mk('span', 'agy-acc-tok', fmtTokens(ts.totalTokens));
+        tokSpan.title = '调用 ' + (ts.calls || 0) + ' 次 · 输出 ' + fmtTokens(ts.outputTokens || 0) + (ts.avgTokPerSec != null ? ' · 均速 ' + ts.avgTokPerSec + ' t/s' : '');
+        footR.appendChild(tokSpan);
       }
-      if (ledgerCompact) {
-        const foldBtn = mk('button', 'agy-mini-btn', '收起 ▴');
-        foldBtn.type = 'button';
-        foldBtn.addEventListener('click', () => { expandedAccId = null; renderPopover(); });
-        footLine.appendChild(foldBtn);
+      if (!ledgerExpandAll && !isEditing) {
+        const detBtn = mk('button', 'agy-det-btn', isDetailed ? '收起 ▴' : '详情 ▾');
+        detBtn.type = 'button';
+        detBtn.setAttribute('aria-expanded', isDetailed ? 'true' : 'false');
+        detBtn.addEventListener('click', (ev) => {
+          ev?.stopPropagation?.();
+          expandedAccId = expandedAccId === acc.id ? null : acc.id;
+          renderPopover();
+        });
+        footR.appendChild(detBtn);
       }
+      footLine.appendChild(footR);
       card.appendChild(footLine);
       listEl.appendChild(card);
     }
@@ -1540,11 +1618,15 @@ export function buildClientScript(options = {}) {
     container.appendChild(statusBox);
 
     const fUrl = mk('div', 'agy-field');
-    fUrl.appendChild(mk('div', 'agy-field-lbl', 'Cloudflare Worker 地址 (URL)'));
+    const urlLbl = mk('label', 'agy-field-lbl', 'Cloudflare Worker 地址 (URL)');
+    urlLbl.setAttribute('for', 'agy-cs-url-in');
+    fUrl.appendChild(urlLbl);
     const uIn = doc.createElement('input');
+    uIn.id = 'agy-cs-url-in';
     uIn.type = 'url';
     uIn.className = 'agy-in';
     uIn.setAttribute('data-agy-zh-ui', '1');
+    uIn.setAttribute('autocomplete', 'url');
     uIn.placeholder = 'https://your-worker.workers.dev';
     uIn.value = cloudFormUrl || cs.url || '';
     uIn.addEventListener('input', () => { cloudFormUrl = uIn.value; });
@@ -1553,17 +1635,22 @@ export function buildClientScript(options = {}) {
 
     const fTok = mk('div', 'agy-field');
     const tokHead = mk('div', 'agy-p-row');
-    tokHead.appendChild(mk('div', 'agy-field-lbl', '同步密钥 (SYNC_TOKEN)'));
+    const tokLbl = mk('label', 'agy-field-lbl', '同步密钥 (SYNC_TOKEN)');
+    tokLbl.setAttribute('for', 'agy-cs-tok-in');
+    tokHead.appendChild(tokLbl);
     const eyeBtn = mk('button', 'agy-mini-btn', showTokenPlain ? '隐藏' : '显示');
     eyeBtn.type = 'button';
+    eyeBtn.setAttribute('aria-pressed', showTokenPlain ? 'true' : 'false');
     eyeBtn.addEventListener('click', () => { showTokenPlain = !showTokenPlain; renderPopover(); });
     tokHead.appendChild(eyeBtn);
     fTok.appendChild(tokHead);
 
     const tIn = doc.createElement('input');
+    tIn.id = 'agy-cs-tok-in';
     tIn.type = showTokenPlain ? 'text' : 'password';
     tIn.className = 'agy-in';
     tIn.setAttribute('data-agy-zh-ui', '1');
+    tIn.setAttribute('autocomplete', 'off');
     tIn.placeholder = cs.configured ? '已安全保存本机（留空保持不变，填新值则覆盖）' : '输入 >=16 位 SYNC_TOKEN';
     tIn.value = cloudFormToken;
     tIn.addEventListener('input', () => { cloudFormToken = tIn.value; });
@@ -1635,11 +1722,14 @@ export function buildClientScript(options = {}) {
     }
     container.appendChild(actBar);
 
-    const guide = mk('div', 'agy-cs-guide');
-    guide.appendChild(mk('div', 'agy-p-k', '3 步免费自建手机看板（Cloudflare Workers）'));
-    guide.appendChild(mk('div', 'agy-cs-step', '1. 新建 Worker 并粘贴项目内 cloud/worker.js'));
-    guide.appendChild(mk('div', 'agy-cs-step', '2. 绑定 D1 (DB) 或 KV (LEDGER_KV)，配置 SYNC_TOKEN 与 VIEW_PASSWORD'));
-    guide.appendChild(mk('div', 'agy-cs-step', '3. 把 Worker 网址与 SYNC_TOKEN 填到上方点「保存并同步」即可'));
+    const guide = mk('details', 'agy-cs-guide');
+    if (!cs.configured) guide.setAttribute('open', '');
+    guide.appendChild(mk('summary', 'agy-cs-sum', '3 步免费自建手机看板（Cloudflare Workers）'));
+    const gBody = mk('div', 'agy-cs-steps');
+    gBody.appendChild(mk('div', 'agy-cs-step', '1. 新建 Worker 并粘贴项目内 cloud/worker.js'));
+    gBody.appendChild(mk('div', 'agy-cs-step', '2. 绑定 D1 (DB) 或 KV (LEDGER_KV)，配置 SYNC_TOKEN 与 VIEW_PASSWORD'));
+    gBody.appendChild(mk('div', 'agy-cs-step', '3. 把 Worker 网址与 SYNC_TOKEN 填到上方点「保存并同步」即可'));
+    guide.appendChild(gBody);
     container.appendChild(guide);
   }
 
@@ -1738,6 +1828,7 @@ export function buildClientScript(options = {}) {
 
   function renderPopover() {
     if (!popoverEl) return;
+    if (metricsBtnEl) metricsBtnEl.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false');
     popoverEl.style.display = popoverOpen ? 'block' : 'none';
     if (!popoverOpen) return;
 
@@ -1746,21 +1837,40 @@ export function buildClientScript(options = {}) {
     const q = currentMetrics?.quota || {};
     const accCount = Array.isArray(currentLedger?.accounts) ? currentLedger.accounts.length : 0;
 
-    const tabs = mk('div', 'agy-p-tabs');
-    for (const [key, lbl] of [
+    const tabSpecs = [
       ['current', '监控'],
       ['accounts', '多号 (' + accCount + ')'],
       ['cloud', '云同步'],
       ['appearance', '外观'],
-    ]) {
-      const tBtn = mk('button', 'agy-p-tab' + (activeTab === key ? ' is-on' : ''), lbl);
+    ];
+    const tabs = mk('div', 'agy-p-tabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', '面板切换');
+    const tabBtns = [];
+    for (let ti = 0; ti < tabSpecs.length; ti += 1) {
+      const [key, lbl] = tabSpecs[ti];
+      const isOn = activeTab === key;
+      const tBtn = mk('button', 'agy-p-tab' + (isOn ? ' is-on' : ''), lbl);
       tBtn.type = 'button';
+      tBtn.setAttribute('role', 'tab');
+      tBtn.setAttribute('aria-selected', isOn ? 'true' : 'false');
       tBtn.addEventListener('click', () => {
         activeTab = key;
         confirmCloudClear = false;
         confirmDeleteId = null;
         renderPopover();
       });
+      tBtn.addEventListener('keydown', (ev) => {
+        if (ev?.key !== 'ArrowRight' && ev?.key !== 'ArrowLeft') return;
+        ev.preventDefault?.();
+        const delta = ev.key === 'ArrowRight' ? 1 : -1;
+        const nextIdx = (ti + delta + tabSpecs.length) % tabSpecs.length;
+        activeTab = tabSpecs[nextIdx][0];
+        renderPopover();
+        const nextBtn = popoverEl?.querySelectorAll?.('.agy-p-tab')?.[nextIdx];
+        nextBtn?.focus?.();
+      });
+      tabBtns.push(tBtn);
       tabs.appendChild(tBtn);
     }
     popoverEl.appendChild(tabs);
@@ -1864,7 +1974,11 @@ export function buildClientScript(options = {}) {
         const bWrap = mk('div', 'agy-p-bwrap');
         const top = mk('div', 'agy-p-row');
         top.appendChild(mk('span', 'agy-p-blbl', winLabel));
-        const eta = bucket.resetTime ? fmtResetClock(bucket.resetTime) + ' (' + fmtResetEta(bucket.resetTime) + ')' : bucket.remainingPct >= 99.9 ? '满额' : '';
+        const eta = bucket.remainingPct >= 99.9
+          ? '满额'
+          : bucket.resetTime
+            ? fmtResetClock(bucket.resetTime) + ' (' + fmtResetEta(bucket.resetTime) + ')'
+            : '';
         top.appendChild(mk('span', 'agy-p-val-sm', bucket.remainingPct + '%' + (eta ? ' · ' + eta : '')));
         bWrap.appendChild(top);
         const bar = mk('div', 'agy-p-bar');
@@ -2108,7 +2222,7 @@ export function buildClientScript(options = {}) {
     if (!popoverEl || !anchorRect) return;
     const vw = Number(win.innerWidth) || 0;
     const vh = Number(win.innerHeight) || 0;
-    const popW = Math.min(396, Math.max(280, vw - 24));
+    const popW = Math.min(420, Math.max(280, vw - 24));
     const popLeft = Math.max(12, Math.min(vw - popW - 12, Math.round(anchorRect.right - popW)));
     const bottomPx = Math.max(12, Math.round(vh - anchorRect.top + 8));
     popoverEl.setAttribute('data-pos', 'composer');
@@ -2116,7 +2230,7 @@ export function buildClientScript(options = {}) {
     popoverEl.style.bottom = bottomPx + 'px';
     popoverEl.style.left = popLeft + 'px';
     popoverEl.style.right = 'auto';
-    popoverEl.style.maxHeight = Math.max(240, Math.round(anchorRect.top - 20)) + 'px';
+    popoverEl.style.maxHeight = Math.max(260, Math.round(anchorRect.top - 20)) + 'px';
   }
 
   function positionDock() {
@@ -2230,18 +2344,19 @@ export function buildClientScript(options = {}) {
     style.id = STYLE_ID;
     style.setAttribute('data-agy-zh-ui', '1');
     style.textContent =
-      '@keyframes agyPopIn{from{opacity:0;transform:translateY(-5px) scale(.985)}to{opacity:1;transform:none}}' +
-      '@keyframes agyPopUp{from{opacity:0;transform:translateY(5px) scale(.985)}to{opacity:1;transform:none}}' +
+      '@keyframes agyFadeIn{from{opacity:0}to{opacity:1}}' +
+      '@keyframes agyPopIn{from{opacity:0;transform:translateY(-6px) scale(.97)}to{opacity:1;transform:none}}' +
+      '@keyframes agyPopUp{from{opacity:0;transform:translateY(6px) scale(.97)}to{opacity:1;transform:none}}' +
       'html[data-agy-dock-pos="composer_top"] [data-testid="agent-input-box"]{padding-top:30px !important;}' +
       '#' + DOCK_ID + '[data-mode="dark"],#' + POPOVER_ID + '[data-mode="dark"],.agy-toast[data-mode="dark"]{' +
-      '--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(13,18,30,0.97);--agy-card:rgba(30,41,59,0.68);--agy-sub:rgba(15,23,42,0.62);' +
-      '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.2);--agy-acc:#38bdf8;' +
-      '--agy-shadow:0 4px 16px rgba(0,0,0,0.28);--agy-pop-shadow:0 20px 50px rgba(0,0,0,0.55);' +
+      'color-scheme:dark;--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(13,18,30,0.97);--agy-card:rgba(30,41,59,0.58);--agy-sub:rgba(15,23,42,0.55);' +
+      '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.18);--agy-acc:#38bdf8;--agy-sb:rgba(148,163,184,0.38);' +
+      '--agy-shadow:0 4px 16px rgba(0,0,0,0.28);--agy-pop-shadow:0 20px 50px rgba(0,0,0,0.55);accent-color:var(--agy-acc);' +
       '}' +
       '#' + DOCK_ID + '[data-mode="light"],#' + POPOVER_ID + '[data-mode="light"],.agy-toast[data-mode="light"]{' +
-      '--agy-bg:rgba(255,255,255,0.9);--agy-pop:rgba(255,255,255,0.98);--agy-card:rgba(241,245,249,0.86);--agy-sub:rgba(248,250,252,0.96);' +
-      '--agy-ink:#0f172a;--agy-ink2:#334155;--agy-mut:#64748b;--agy-line:rgba(15,23,42,0.11);--agy-acc:#0284c7;' +
-      '--agy-shadow:0 2px 10px rgba(15,23,42,0.08);--agy-pop-shadow:0 18px 44px rgba(15,23,42,0.15);' +
+      'color-scheme:light;--agy-bg:rgba(255,255,255,0.92);--agy-pop:rgba(255,255,255,0.98);--agy-card:rgba(241,245,249,0.74);--agy-sub:rgba(248,250,252,0.92);' +
+      '--agy-ink:#0f172a;--agy-ink2:#334155;--agy-mut:#64748b;--agy-line:rgba(15,23,42,0.1);--agy-acc:#0284c7;--agy-sb:rgba(100,116,139,0.42);' +
+      '--agy-shadow:0 2px 10px rgba(15,23,42,0.08);--agy-pop-shadow:0 18px 44px rgba(15,23,42,0.14);accent-color:var(--agy-acc);' +
       '}' +
       '#' + DOCK_ID + '{' +
       'position:fixed;top:11px;right:204px;z-index:2147483000;-webkit-app-region:no-drag;box-sizing:border-box;' +
@@ -2264,7 +2379,10 @@ export function buildClientScript(options = {}) {
       '#' + DOCK_ID + '[data-pos="composer_top"] #' + METRICS_BTN_ID + '{flex:1;min-width:0;justify-content:flex-start;overflow:hidden;white-space:nowrap;}' +
       '#' + DOCK_ID + '[data-narrow="1"] .agy-t-md{display:none;}' +
       '#' + DOCK_ID + '[data-tiny="1"] .agy-t-md,#' + DOCK_ID + '[data-tiny="1"] .agy-t-sm{display:none;}' +
-      '#' + POPOVER_ID + '[data-pos="composer"]{animation:agyPopUp .14s ease;overflow-y:auto;}' +
+      '#' + POPOVER_ID + '[data-pos="composer"]{transform-origin:bottom right;overflow-y:auto;overflow-x:hidden;}' +
+      '@media (prefers-reduced-motion:no-preference){#' + POPOVER_ID + '{animation:agyPopIn 220ms ease-out both;animation-timing-function:linear(0,0.45 18%,1.04 48%,0.99 72%,1);}#' + POPOVER_ID + '[data-pos="composer"]{animation-name:agyPopUp;}#' + POPOVER_ID + ' button:active,#' + DOCK_ID + ' button:active{scale:0.97;}}' +
+      '@media (prefers-reduced-motion:reduce){#' + POPOVER_ID + '{animation:agyFadeIn 100ms ease-out both;}}' +
+      '#' + DOCK_ID + ' :is(button,input,summary):focus-visible,#' + POPOVER_ID + ' :is(button,input,summary):focus-visible{outline:2px solid var(--agy-acc);outline-offset:2px;}' +
       '.agy-dock-prog{position:absolute;left:10px;right:10px;bottom:0;height:2px;border-radius:2px;background:rgba(148,163,184,0.14);pointer-events:none;overflow:hidden;}' +
       '.agy-dock-prog-fill{height:100%;width:0;border-radius:2px;transition:width .35s ease,background .35s ease;}' +
       '#' + PILL_ID + ',#' + METRICS_BTN_ID + '{' +
@@ -2289,10 +2407,10 @@ export function buildClientScript(options = {}) {
       '.agy-m-dim{color:var(--agy-mut);}' +
       '@media (max-width:1120px){#' + DOCK_ID + '[data-pos="topbar"] .agy-t-md,#' + DOCK_ID + '[data-pos="topbar"] .agy-t-sm{display:none;}}' +
       '#' + POPOVER_ID + '{' +
-      'position:fixed;top:46px;right:204px;z-index:2147483001;width:396px;max-width:calc(100vw - 28px);-webkit-app-region:no-drag;' +
-      'padding:14px 15px;border-radius:16px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);' +
+      'position:fixed;top:46px;right:204px;z-index:2147483001;width:420px;max-width:calc(100vw - 24px);box-sizing:border-box;overflow-x:hidden;overscroll-behavior:contain;-webkit-app-region:no-drag;' +
+      'padding:13px 14px;border-radius:16px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);transform-origin:top right;' +
       'font:400 12px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
-      'backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:var(--agy-pop-shadow);display:none;animation:agyPopIn .14s ease;' +
+      'backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:var(--agy-pop-shadow);display:none;' +
       '}' +
       '.agy-p-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:3px;border-radius:10px;background:var(--agy-card);margin-bottom:11px;}' +
       '.agy-p-tab{border:none;border-radius:7px;padding:5px 4px;background:transparent;color:var(--agy-mut);font:500 11.5px/1.2 inherit;cursor:pointer;transition:all .14s ease;}' +
@@ -2324,104 +2442,139 @@ export function buildClientScript(options = {}) {
       '.agy-p-blbl{font-size:11px;color:var(--agy-mut);}' +
       '.agy-p-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:11px;padding-top:9px;border-top:1px solid var(--agy-line);}' +
       '.agy-p-acts{display:flex;gap:6px;}' +
-      '.agy-p-btn{padding:4px 10px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11.5px;font-weight:500;cursor:pointer;transition:all .14s ease;}' +
+      '.agy-p-btn{min-block-size:26px;padding:4px 10px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11.5px;font-weight:500;cursor:pointer;transition:border-color .14s,color .14s,background .14s,scale .12s;}' +
       '.agy-p-btn:hover{border-color:var(--agy-acc);color:var(--agy-acc);}' +
       '.agy-p-btn:disabled{opacity:.55;cursor:not-allowed;}' +
       '.agy-p-btn-pri{background:var(--agy-acc);border-color:var(--agy-acc);color:#fff;}' +
       '.agy-p-btn-pri:hover{color:#fff;filter:brightness(1.08);}' +
       '.agy-btn-danger:hover{border-color:#ef4444;color:#ef4444;}' +
-      '.agy-in{width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-sub);color:var(--agy-ink);font:12px/1.3 inherit;outline:none;margin-bottom:7px;}' +
-      '.agy-in:focus{border-color:var(--agy-acc);box-shadow:0 0 0 2px rgba(56,189,248,0.18);}' +
-      '.agy-in-sm{padding:5px 8px;font-size:11.5px;margin-bottom:5px;}' +
-      '.agy-acc-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:8px;}' +
-      '.agy-acc-kpi{padding:7px 8px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
-      '.agy-acc-kpi.is-click{cursor:pointer;}.agy-acc-kpi.is-click:hover{border-color:var(--agy-acc);}' +
-      '.agy-ak-k{font-size:10px;color:var(--agy-mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.agy-ak-v{font-size:12.5px;font-weight:700;color:var(--agy-ink);margin-top:2px;font-variant-numeric:tabular-nums;white-space:nowrap;}' +
-      '.agy-ak-s{font-size:10px;color:var(--agy-mut);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.agy-acc-up{margin-bottom:8px;padding:7px 9px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);display:flex;flex-direction:column;gap:4px;}' +
+      '.agy-in{width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid var(--agy-line);background:var(--agy-sub);color:var(--agy-ink);font:12px/1.3 inherit;margin-bottom:7px;transition:border-color .14s;}' +
+      '.agy-in:focus-visible{border-color:var(--agy-acc);outline:2px solid color-mix(in oklab,var(--agy-acc) 28%,transparent);outline-offset:0;}' +
+      '.agy-in-sm{padding:5px 8px;font-size:11.5px;margin-bottom:6px;}' +
+      '.agy-sum-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;padding:5px 9px;border-radius:9px;background:var(--agy-card);font-size:11px;}' +
+      '.agy-sum-stats{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;}' +
+      '.agy-sum-chip{color:var(--agy-ink2);font-weight:600;font-variant-numeric:tabular-nums;}' +
+      '.agy-sum-chip.is-tok{color:var(--agy-acc);}' +
+      '.agy-sum-dim{font-size:10.5px;color:var(--agy-mut);}' +
+      '.agy-sum-up{border:0;background:transparent;color:var(--agy-acc);font:600 10.5px/1.2 inherit;padding:2px 5px;border-radius:6px;cursor:pointer;flex-shrink:0;}' +
+      '.agy-sum-up:hover,.agy-sum-up.is-on{background:color-mix(in oklab,var(--agy-acc) 14%,transparent);}' +
+      '.agy-acc-up{margin-bottom:7px;padding:7px 9px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);display:flex;flex-direction:column;gap:4px;}' +
       '.agy-acc-up-row{font-size:10.5px;}' +
       '.agy-acc-up-l{color:var(--agy-ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
       '.agy-acc-up-r{color:var(--agy-acc);font-weight:600;flex-shrink:0;font-variant-numeric:tabular-nums;}' +
-      '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:7px;}' +
+      '.agy-acc-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:7px;}' +
+      '.agy-acc-seg{display:inline-flex;padding:2px;border-radius:8px;background:var(--agy-card);gap:2px;}' +
+      '.agy-seg-btn{min-block-size:22px;padding:2px 8px;border:0;border-radius:6px;background:transparent;color:var(--agy-mut);font:500 10.5px/1.2 inherit;cursor:pointer;transition:background .14s,color .14s;}' +
+      '.agy-seg-btn:hover{color:var(--agy-ink);}' +
+      '.agy-seg-btn.is-on{background:var(--agy-pop);color:var(--agy-acc);font-weight:650;box-shadow:0 1px 2px rgba(0,0,0,0.08);}' +
       '.agy-grp-bar{margin-bottom:7px;}' +
       '.agy-grp-pill{padding:2px 7px;font-size:10.5px;}' +
-      '.agy-acc-pills{display:flex;flex-wrap:wrap;gap:4px;}' +
-      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10.5px;cursor:pointer;}' +
-      '.agy-acc-pill.is-on{border-color:var(--agy-acc);background:rgba(56,189,248,0.14);color:var(--agy-acc);font-weight:600;}' +
-      '.agy-acc-best{display:flex;align-items:center;gap:7px;padding:7px 9px;border-radius:10px;background:rgba(34,197,94,0.11);border:1px solid rgba(34,197,94,0.28);margin-bottom:8px;cursor:pointer;}' +
-      '.agy-acc-best.is-switch{background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.36);}' +
+      '.agy-acc-pills{display:flex;flex-wrap:wrap;flex-wrap:balance;gap:4px;}' +
+      '.agy-acc-pill{display:inline-flex;align-items:center;gap:4px;min-block-size:24px;padding:2px 7px;border-radius:7px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10.5px;cursor:pointer;transition:border-color .14s,color .14s,background .14s;}' +
+      '.agy-acc-pill:hover{color:var(--agy-ink);border-color:color-mix(in oklab,var(--agy-ink) 24%,transparent);}' +
+      '.agy-acc-pill.is-on{border-color:var(--agy-acc);background:color-mix(in oklab,var(--agy-acc) 13%,transparent);color:var(--agy-acc);font-weight:600;}' +
+      '.agy-acc-best{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border-radius:10px;background:color-mix(in oklab,#16a34a 10%,transparent);border:1px solid color-mix(in oklab,#16a34a 28%,transparent);margin-bottom:7px;cursor:pointer;text-align:left;font:inherit;color:inherit;transition:background .14s,border-color .14s;}' +
+      '.agy-acc-best:hover{background:color-mix(in oklab,#16a34a 15%,transparent);}' +
+      '.agy-acc-best.is-switch{background:color-mix(in oklab,#d97706 11%,transparent);border-color:color-mix(in oklab,#d97706 34%,transparent);}' +
       '.agy-best-pill{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:#16a34a;color:#fff;flex-shrink:0;}' +
       '.agy-acc-best.is-switch .agy-best-pill{background:#d97706;}' +
-      '.agy-best-txt{font-size:11px;font-weight:600;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;}' +
+      '.agy-best-txt{font-size:11px;font-weight:600;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;font-variant-numeric:tabular-nums;}' +
       '.agy-best-copy{font-size:10px;color:var(--agy-mut);flex-shrink:0;}' +
       '.agy-acc-empty{padding:16px 8px;text-align:center;color:var(--agy-mut);font-size:11.5px;}' +
-      '.agy-acc-list{max-height:370px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:3px;}' +
-      '.agy-acc-list::-webkit-scrollbar{width:4px;}.agy-acc-list::-webkit-scrollbar-thumb{background:rgba(148,163,184,0.3);border-radius:999px;}' +
-      '.agy-acc-card{padding:8px 9px;border-radius:10px;background:var(--agy-card);border:1px solid var(--agy-line);}' +
-      '.agy-acc-card.is-cur{border-color:var(--agy-acc);}' +
-      '.agy-acc-card.is-pin{box-shadow:inset 2px 0 0 #d97706;}' +
-      '.agy-acc-card.is-cmp{cursor:pointer;}.agy-acc-card.is-cmp:hover{border-color:var(--agy-acc);}' +
-      '.agy-acc-id{display:flex;align-items:center;gap:4px;min-width:0;flex:1;}' +
-      '.agy-acc-mail{font-size:11.5px;font-weight:650;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;}' +
+      '.agy-acc-list{position:relative;max-block-size:408px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:var(--agy-sb) transparent;container-type:scroll-state;display:flex;flex-direction:column;gap:6px;margin-inline-end:-6px;padding-inline-end:2px;}' +
+      '@supports not (scrollbar-color:auto){.agy-acc-list{scrollbar-width:auto;}.agy-acc-list::-webkit-scrollbar{width:5px;}.agy-acc-list::-webkit-scrollbar-thumb{background:var(--agy-sb);border-radius:999px;}}' +
+      '.agy-acc-list::before,.agy-acc-list::after{content:"";display:block;position:sticky;block-size:10px;z-index:2;pointer-events:none;opacity:0;transition:opacity .18s;flex-shrink:0;}' +
+      '.agy-acc-list::before{inset-block-start:0;margin-block-end:-10px;background:radial-gradient(farthest-side at 50% 0,rgba(15,23,42,.14),transparent);}' +
+      '.agy-acc-list::after{inset-block-end:0;margin-block-start:-10px;background:radial-gradient(farthest-side at 50% 100%,rgba(15,23,42,.14),transparent);}' +
+      '@container scroll-state(scrollable:block-start){.agy-acc-list::before{opacity:1;}}' +
+      '@container scroll-state(scrollable:block-end){.agy-acc-list::after{opacity:1;}}' +
+      '.agy-acc-card{padding:8px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);transition:border-color .14s,background .14s;}' +
+      '.agy-acc-card:hover{border-color:color-mix(in oklab,var(--agy-ink) 18%,transparent);}' +
+      '.agy-acc-card.is-cur{border-color:color-mix(in oklab,var(--agy-acc) 55%,transparent);background:color-mix(in oklab,var(--agy-acc) 6%,var(--agy-card));box-shadow:inset 3px 0 0 var(--agy-acc);}' +
+      '.agy-acc-card.is-pin:not(.is-cur){box-shadow:inset 3px 0 0 #d97706;}' +
+      '.agy-acc-hd{min-block-size:22px;}' +
+      '.agy-acc-id{display:flex;align-items:center;gap:5px;min-width:0;flex:1;}' +
+      '.agy-cur-dot{width:6px;height:6px;border-radius:50%;background:#22c55e;flex-shrink:0;box-shadow:0 0 0 2px color-mix(in oklab,#22c55e 24%,transparent);}' +
+      '.agy-acc-mail{padding:0;border:0;background:transparent;font:650 11.5px/1.3 inherit;color:var(--agy-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;text-align:left;min-width:0;}' +
       '.agy-acc-mail:hover{color:var(--agy-acc);}' +
-      '.agy-acc-pin-tag{font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.18);color:#d97706;flex-shrink:0;}' +
-      '.agy-acc-grp-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(139,92,246,0.16);color:#8b5cf6;flex-shrink:0;}' +
+      '.agy-acc-pin-tag{font-size:9.5px;font-weight:650;padding:1px 4px;border-radius:4px;background:color-mix(in oklab,#d97706 16%,transparent);color:#d97706;flex-shrink:0;}' +
+      '.agy-acc-grp-tag{font-size:9.5px;font-weight:600;padding:1px 5px;border-radius:4px;background:color-mix(in oklab,#8b5cf6 15%,transparent);color:#8b5cf6;flex-shrink:0;}' +
       '.agy-hbadge{font-size:9.5px;font-weight:650;padding:1px 5px;border-radius:999px;flex-shrink:0;}' +
-      '.agy-hbadge.is-good{background:rgba(34,197,94,0.14);color:#16a34a;}' +
-      '.agy-hbadge.is-rec{background:rgba(16,185,129,0.16);color:#059669;}' +
-      '.agy-hbadge.is-ok{background:rgba(56,189,248,0.14);color:var(--agy-acc);}' +
-      '.agy-hbadge.is-warn{background:rgba(245,158,11,0.16);color:#d97706;}' +
-      '.agy-hbadge.is-bad{background:rgba(239,68,68,0.15);color:#ef4444;}' +
+      '.agy-hbadge.is-good{background:color-mix(in oklab,#16a34a 14%,transparent);color:#16a34a;}' +
+      '.agy-hbadge.is-rec{background:color-mix(in oklab,#059669 15%,transparent);color:#059669;}' +
+      '.agy-hbadge.is-ok{background:color-mix(in oklab,var(--agy-acc) 14%,transparent);color:var(--agy-acc);}' +
+      '.agy-hbadge.is-warn{background:color-mix(in oklab,#d97706 16%,transparent);color:#d97706;}' +
+      '.agy-hbadge.is-bad{background:color-mix(in oklab,#ef4444 15%,transparent);color:#ef4444;}' +
       '.agy-hbadge.is-mut{background:rgba(148,163,184,0.14);color:var(--agy-mut);}' +
-      '.agy-acc-ops{display:flex;gap:3px;flex-shrink:0;}' +
-      '.agy-mini-btn{padding:2px 5px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10px;cursor:pointer;}' +
+      '.agy-acc-ops{display:flex;gap:3px;flex-shrink:0;opacity:.76;transition:opacity .14s;}' +
+      '.agy-acc-card:hover .agy-acc-ops,.agy-acc-card:focus-within .agy-acc-ops{opacity:1;}' +
+      '@media (hover:none){.agy-acc-ops{opacity:1;}}' +
+      '.agy-mini-btn{min-block-size:20px;padding:1px 6px;border-radius:5px;border:1px solid var(--agy-line);background:transparent;color:var(--agy-mut);font-size:10px;cursor:pointer;transition:border-color .12s,color .12s,background .12s;}' +
       '.agy-mini-btn:hover,.agy-mini-btn.is-on{color:var(--agy-acc);border-color:var(--agy-acc);}' +
-      '.agy-mini-btn.is-pin-on{color:#d97706;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);}' +
+      '.agy-mini-btn.is-pin-on{color:#d97706;border-color:rgba(245,158,11,0.45);background:color-mix(in oklab,#d97706 12%,transparent);}' +
       '.agy-mini-pri{background:var(--agy-acc);border-color:var(--agy-acc);color:#fff;}' +
       '.agy-mini-pri:hover{color:#fff;}' +
-      '.agy-mini-del:hover,.agy-mini-del.is-danger{color:#ef4444;border-color:#ef4444;background:rgba(239,68,68,0.12);}' +
-      '.agy-cmp-row{display:flex;align-items:center;gap:6px;margin-top:5px;font-size:10.5px;font-variant-numeric:tabular-nums;}' +
-      '.agy-cmp-pill{padding:1px 6px;border-radius:5px;background:var(--agy-sub);border:1px solid var(--agy-line);color:var(--agy-ink2);font-weight:600;}' +
-      '.agy-cmp-tok{color:var(--agy-acc);font-weight:500;}' +
-      '.agy-cmp-eta{color:var(--agy-mut);}' +
-      '.agy-cmp-more{margin-left:auto;color:var(--agy-mut);font-size:10px;}' +
-      '.agy-edit-box{margin-top:7px;padding:7px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
-      '.agy-qgrp-row{margin-bottom:5px;}' +
+      '.agy-mini-del:hover,.agy-mini-del.is-danger{color:#ef4444;border-color:#ef4444;background:color-mix(in oklab,#ef4444 12%,transparent);}' +
+      '.agy-q-matrix{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid var(--agy-line);}' +
+      '.agy-qm-row{display:flex;align-items:center;gap:7px;font-size:10.5px;font-variant-numeric:tabular-nums;}' +
+      '.agy-qm-fam{display:inline-flex;align-items:center;gap:5px;width:54px;flex-shrink:0;color:var(--agy-ink2);font-weight:600;}' +
+      '.agy-qm-bar{flex:1;height:4px;margin-top:0;min-width:46px;}' +
+      '.agy-qm-v5{color:var(--agy-ink);font-weight:600;white-space:nowrap;flex-shrink:0;min-width:84px;text-align:right;}' +
+      '.agy-qm-vw{color:var(--agy-mut);white-space:nowrap;flex-shrink:0;min-width:44px;text-align:right;padding-left:6px;border-left:1px solid var(--agy-line);}' +
+      '.agy-qm-v5.is-warn,.agy-w-v.is-warn{color:#d97706;}' +
+      '.agy-qm-v5.is-bad,.agy-w-v.is-bad{color:#ef4444;}' +
+      '.agy-edit-box{margin-top:7px;padding:8px;border-radius:9px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
+      '.agy-qgrp-row{margin-bottom:6px;}' +
       '.agy-edit-foot{margin-top:4px;}' +
       '.agy-chk-lbl{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--agy-ink2);cursor:pointer;}' +
-      '.agy-acc-stack{display:flex;flex-direction:column;gap:5px;margin-top:6px;}' +
-      '.agy-acc-col{padding:5px 7px;border-radius:8px;background:var(--agy-sub);border:1px solid var(--agy-line);}' +
-      '.agy-acc-fam{font-size:10.5px;font-weight:650;color:var(--agy-ink);}' +
+      '.agy-acc-stack{display:flex;flex-direction:column;gap:6px;margin-top:7px;padding-top:7px;border-top:1px solid var(--agy-line);}' +
+      '.agy-acc-col{padding:4px 2px;}' +
+      '.agy-acc-col+.agy-acc-col{padding-top:6px;border-top:1px dashed var(--agy-line);}' +
+      '.agy-acc-fam{font-size:11px;font-weight:650;color:var(--agy-ink);}' +
       '.agy-w-inline{display:flex;align-items:center;gap:7px;margin-top:4px;}' +
       '.agy-w-k{width:18px;font-size:10px;font-weight:600;color:var(--agy-mut);flex-shrink:0;}' +
       '.agy-w-bar{flex:1;height:4px;margin-top:0;}' +
-      '.agy-w-v{font-size:10.5px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;min-width:86px;text-align:right;}' +
+      '.agy-w-v{font-size:10.5px;color:var(--agy-ink2);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;min-width:88px;text-align:right;}' +
       '.agy-acc-rec{color:#10b981;font-weight:600;}' +
-      '.agy-acc-foot{margin-top:5px;}' +
-      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);font-variant-numeric:tabular-nums;white-space:nowrap;}' +
-      '.agy-acc-meta{font-size:10.5px;color:var(--agy-mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.agy-acc-tgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin-top:7px;padding:6px 8px;border-radius:8px;background:var(--agy-sub);}' +
+      '.agy-tcell{display:flex;flex-direction:column;gap:1px;min-width:0;}' +
+      '.agy-tk{font-size:9.5px;color:var(--agy-mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.agy-tv{font-size:11px;font-weight:650;color:var(--agy-ink);font-variant-numeric:tabular-nums;white-space:nowrap;}' +
+      '.agy-acc-foot{margin-top:6px;padding-top:5px;border-top:1px solid var(--agy-line);}' +
+      '.agy-acc-fr{display:inline-flex;align-items:center;gap:6px;flex-shrink:0;}' +
+      '.agy-acc-tok{font-size:10.5px;color:var(--agy-acc);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}' +
+      '.agy-acc-meta{font-size:10.5px;color:var(--agy-mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}' +
+      '.agy-det-btn{border:0;background:transparent;color:var(--agy-mut);font:500 10px/1.2 inherit;padding:2px 4px;border-radius:4px;cursor:pointer;}' +
+      '.agy-det-btn:hover{color:var(--agy-acc);background:color-mix(in oklab,var(--agy-acc) 10%,transparent);}' +
       '.agy-cs-box{padding:10px 11px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);margin-bottom:10px;}' +
       '.agy-cs-box.is-ok{border-color:rgba(34,197,94,0.36);}' +
       '.agy-cs-box.is-error{border-color:rgba(239,68,68,0.42);}' +
       '.agy-cs-title{font-size:12px;font-weight:650;color:var(--agy-ink);}' +
       '.agy-cs-sub{font-size:11px;color:var(--agy-mut);margin-top:4px;word-break:break-all;}' +
       '.agy-cs-err{font-size:11px;color:#ef4444;margin-top:4px;font-weight:500;}' +
-      '.agy-field{margin-bottom:6px;}' +
-      '.agy-field-lbl{font-size:11px;font-weight:500;color:var(--agy-ink2);margin-bottom:4px;}' +
+      '.agy-field{margin-bottom:7px;}' +
+      '.agy-field-lbl{display:block;font-size:11px;font-weight:500;color:var(--agy-ink2);margin-bottom:4px;}' +
       '.agy-cs-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;margin-bottom:10px;}' +
-      '.agy-cs-guide{padding:9px 10px;border-radius:10px;background:var(--agy-sub);border:1px dashed var(--agy-line);}' +
+      '.agy-cs-guide{padding:8px 10px;border-radius:10px;background:var(--agy-sub);border:1px dashed var(--agy-line);}' +
+      '.agy-cs-sum{list-style:none;cursor:pointer;font-size:11px;font-weight:600;color:var(--agy-ink2);display:flex;align-items:center;gap:5px;}' +
+      '.agy-cs-sum::before{content:"▸";display:inline-block;transition:rotate .18s;}' +
+      '.agy-cs-guide[open]>.agy-cs-sum::before{rotate:90deg;}' +
+      '.agy-cs-guide::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout;}' +
+      '.agy-cs-guide:not([open])::details-content{block-size:0;}' +
+      '@media (prefers-reduced-motion:no-preference){.agy-cs-guide::details-content{transition:block-size .24s ease,content-visibility .24s ease;transition-behavior:allow-discrete;}}' +
+      '.agy-cs-steps{padding-top:4px;}' +
       '.agy-cs-step{font-size:11px;color:var(--agy-mut);margin-top:3px;}' +
       '.agy-set-sec{margin-bottom:11px;}' +
       '.agy-theme-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px;}' +
-      '.agy-theme-chip{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:9px;border:1px solid var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;cursor:pointer;}' +
-      '.agy-theme-chip.is-on{border-color:var(--agy-acc);box-shadow:0 0 0 1px var(--agy-acc);font-weight:600;}' +
+      '.agy-theme-chip{display:flex;align-items:center;gap:6px;min-block-size:28px;padding:5px 8px;border-radius:9px;border:2px solid transparent;box-shadow:inset 0 0 0 1px var(--agy-line);background:var(--agy-card);color:var(--agy-ink);font-size:11px;cursor:pointer;transition:border-color .14s;}' +
+      '.agy-theme-chip.is-on{border-color:var(--agy-acc);box-shadow:none;font-weight:600;}' +
       '.agy-swatch{width:14px;height:14px;border-radius:50%;border:1px solid rgba(128,128,128,0.35);flex-shrink:0;}' +
       '.agy-adot{width:8px;height:8px;border-radius:50%;display:inline-block;}' +
-      '.agy-sw-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 9px;margin-top:5px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);cursor:pointer;}' +
+      '.agy-sw-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-block-size:32px;padding:6px 9px;margin-top:5px;border-radius:9px;background:var(--agy-card);border:1px solid var(--agy-line);cursor:pointer;}' +
       '.agy-sw-l{min-width:0;}.agy-sw-t{font-size:11.5px;font-weight:600;color:var(--agy-ink);}.agy-sw-d{font-size:10.5px;color:var(--agy-mut);}' +
       '.agy-sw-chk{width:15px;height:15px;accent-color:var(--agy-acc);cursor:pointer;flex-shrink:0;}' +
-      '.agy-toast{position:fixed;top:48px;left:50%;transform:translateX(-50%) translateY(-6px);z-index:2147483002;padding:6px 14px;border-radius:999px;background:var(--agy-pop);color:var(--agy-ink);border:1px solid var(--agy-line);box-shadow:var(--agy-pop-shadow);font:500 12px/1.2 system-ui,sans-serif;opacity:0;pointer-events:none;transition:all .16s ease;}' +
+      '@media (forced-colors:active){#' + DOCK_ID + ',#' + POPOVER_ID + ',.agy-acc-card,.agy-p-btn,.agy-theme-chip{border:1px solid CanvasText !important;box-shadow:none !important;}.agy-p-tab.is-on,.agy-seg-btn.is-on,.agy-theme-chip.is-on{outline:2px solid Highlight !important;}}' +
+      '.agy-toast{position:fixed;top:48px;left:50%;transform:translateX(-50%) translateY(-6px);z-index:2147483002;padding:6px 14px;border-radius:999px;background:var(--agy-pop);color:var(--agy-ink);border:1px solid var(--agy-line);box-shadow:var(--agy-pop-shadow);font:500 12px/1.2 system-ui,sans-serif;opacity:0;pointer-events:none;transition:opacity .16s ease,transform .16s ease;}' +
       '.agy-toast.is-show{opacity:1;transform:translateX(-50%) translateY(0);}';
     doc.head.appendChild(style);
 
@@ -2444,6 +2597,9 @@ export function buildClientScript(options = {}) {
     const mBtn = mk('button');
     mBtn.id = METRICS_BTN_ID;
     mBtn.type = 'button';
+    mBtn.setAttribute('aria-haspopup', 'dialog');
+    mBtn.setAttribute('aria-controls', POPOVER_ID);
+    mBtn.setAttribute('aria-expanded', 'false');
     mBtn.title = '点击展开监控、多号额度、云同步与外观设置';
     mBtn.addEventListener('click', () => {
       popoverOpen = !popoverOpen;
@@ -2466,6 +2622,8 @@ export function buildClientScript(options = {}) {
 
     const pop = mk('div');
     pop.id = POPOVER_ID;
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Antigravity 用量与多号面板');
     doc.body.appendChild(pop);
 
     dockEl = dock; pillEl = btn; sepEl = sep; statusDotEl = dot; labelEl = text;
@@ -2481,6 +2639,15 @@ export function buildClientScript(options = {}) {
     if (ev && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && String(ev.key || '').toLowerCase() === 'z') {
       ev.preventDefault?.();
       toggle();
+      return;
+    }
+    if (ev && ev.key === 'Escape' && popoverOpen && !editingAccId) {
+      ev.preventDefault?.();
+      popoverOpen = false;
+      confirmDeleteId = null;
+      confirmCloudClear = false;
+      renderPopover();
+      metricsBtnEl?.focus?.();
     }
   }
 

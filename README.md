@@ -1,4 +1,4 @@
-# agy-zh-prism · Antigravity 光学主题、代码审阅与多号云端额度插件（v0.8.3）
+# agy-zh-prism · Antigravity 光学主题、代码审阅与多号云端额度插件（v0.9.0）
 
 标准 Antigravity 原生插件（`plugin.json` + `sidecars/daemon/sidecar.json`），零第三方运行依赖、不修改 `app.asar`、不污染官方安装包。
 
