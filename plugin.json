@@ -1,7 +1,7 @@
 {
   "name": "agy-zh-prism",
   "displayName": "Antigravity 主题、监控与多号额度",
-  "description": "给 Antigravity 增加实时监控、多账号额度管理、主题配色、云端手机看板和可选中文界面（零依赖，不修改安装包）",
+  "description": "给 Antigravity 增加实时监控、多账号额度管理、主题配色、云端看板和可选中文界面（零依赖，不修改安装包）",
   "version": "1.0.0",
   "logo": "assets/logo.svg"
 }

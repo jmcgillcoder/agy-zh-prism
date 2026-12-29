@@ -911,7 +911,7 @@ $('al-save').onclick=async()=>{
 };
 $('al-test').onclick=async()=>{
   const d=await postJson('/api/alert/test',{url:$('al-url').value});
-  toast(d&&d.ok?'测试推送已发送，请查看手机':'发送失败：'+(d?.error||'请检查地址'));
+  toast(d&&d.ok?'测试推送已发送，请查收通知':'发送失败：'+(d?.error||'请检查地址'));
 };
 
 $('b-exp').onclick=()=>{

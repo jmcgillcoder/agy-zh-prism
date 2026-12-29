@@ -1619,7 +1619,7 @@ export function buildClientScript(options = {}) {
     } else if (cs.configured && cs.url) {
       statusBox.appendChild(mk('div', 'agy-cs-sub', '目标地址：' + cs.url));
     } else {
-      statusBox.appendChild(mk('div', 'agy-cs-sub', '配置自建 Cloudflare Worker 后，电脑关机也能用手机查额度与恢复提醒。'));
+      statusBox.appendChild(mk('div', 'agy-cs-sub', '配置自建 Cloudflare Worker 后，电脑关机也能通过云端看板查额度与收恢复提醒。'));
     }
     container.appendChild(statusBox);
 
@@ -1736,7 +1736,7 @@ export function buildClientScript(options = {}) {
         cloudGuideOpen = Boolean(guide.open);
       }
     });
-    guide.appendChild(mk('summary', 'agy-cs-sum', '3 步免费自建手机看板（Cloudflare Workers）'));
+    guide.appendChild(mk('summary', 'agy-cs-sum', '3 步免费自建云端看板（Cloudflare Workers）'));
     const gBody = mk('div', 'agy-cs-steps');
     gBody.appendChild(mk('div', 'agy-cs-step', '1. 新建 Worker 并粘贴项目内 cloud/worker.js'));
     gBody.appendChild(mk('div', 'agy-cs-step', '2. 绑定 D1 (DB) 或 KV (LEDGER_KV)，配置 SYNC_TOKEN 与 VIEW_PASSWORD'));
