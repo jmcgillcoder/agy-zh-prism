@@ -1634,7 +1634,7 @@ export function buildClientScript(options = {}) {
     uIn.setAttribute('data-agy-zh-ui', '1');
     uIn.setAttribute('autocomplete', 'url');
     uIn.placeholder = 'https://your-worker.workers.dev';
-    uIn.value = cloudFormUrl || cs.url || '';
+    uIn.value = cloudFormUrl;
     uIn.addEventListener('input', () => { cloudFormUrl = uIn.value; });
     fUrl.appendChild(uIn);
     container.appendChild(fUrl);
@@ -1668,7 +1668,7 @@ export function buildClientScript(options = {}) {
     saveBtn.type = 'button';
     saveBtn.disabled = cloudBusy;
     saveBtn.addEventListener('click', () => {
-      const nextUrl = String(cloudFormUrl || cs.url || '').trim().replace(/\\/+$/, '');
+      const nextUrl = String(cloudFormUrl || '').trim().replace(/\\/+$/, '');
       const nextTok = String(cloudFormToken || '').trim();
       if (!/^https?:\\/\\/.+/.test(nextUrl)) {
         showToast('请输入以 https:// 开头的云端地址');
@@ -2132,7 +2132,11 @@ export function buildClientScript(options = {}) {
     const changed = !sig || sig !== lastCloudStatusSig;
     lastCloudStatusSig = sig;
     currentCloudStatus = statusPayload;
-    if (!cloudFormUrl && statusPayload.url) cloudFormUrl = statusPayload.url;
+    if (changed && !isPopoverInputFocused()) {
+      cloudFormUrl = statusPayload.url || '';
+    } else if (!cloudFormUrl && statusPayload.url) {
+      cloudFormUrl = statusPayload.url;
+    }
     if (changed || wasBusy) syncCloudDot();
     if (wasBusy) {
       if (statusPayload.state === 'ok') showToast('云端同步成功（共 ' + statusPayload.accountCount + ' 个账号）');
@@ -2505,7 +2509,7 @@ export function buildClientScript(options = {}) {
       '.agy-m-dim{color:var(--agy-mut);}' +
       '@media (max-width:1120px){#' + DOCK_ID + '[data-pos="topbar"] .agy-t-md,#' + DOCK_ID + '[data-pos="topbar"] .agy-t-sm{display:none;}}' +
       '#' + POPOVER_ID + '{' +
-      'position:fixed;top:46px;right:204px;z-index:2147483001;width:392px;max-width:calc(100vw - 24px);box-sizing:border-box;overflow-x:hidden;overscroll-behavior:contain;-webkit-app-region:no-drag;' +
+      'position:fixed;top:46px;right:204px;z-index:2147483001;width:392px;max-width:calc(100vw - 24px);box-sizing:border-box;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-app-region:no-drag;' +
       'padding:10px 12px;border-radius:14px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);transform-origin:top right;' +
       'font:400 12px/1.4 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
       'backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:var(--agy-pop-shadow);display:none;' +
@@ -2584,8 +2588,10 @@ export function buildClientScript(options = {}) {
       '.agy-acc-list{position:relative;max-block-size:408px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:var(--agy-sb) transparent;container-type:scroll-state;display:flex;flex-direction:column;gap:6px;margin-inline-end:-6px;padding-inline-end:2px;}' +
       '@supports not (scrollbar-color:auto){.agy-acc-list{scrollbar-width:auto;}.agy-acc-list::-webkit-scrollbar{width:5px;}.agy-acc-list::-webkit-scrollbar-thumb{background:var(--agy-sb);border-radius:999px;}}' +
       '.agy-acc-list::before,.agy-acc-list::after{content:"";display:block;position:sticky;block-size:10px;z-index:2;pointer-events:none;opacity:0;transition:opacity .18s;flex-shrink:0;}' +
-      '.agy-acc-list::before{inset-block-start:0;margin-block-end:-10px;background:radial-gradient(farthest-side at 50% 0,rgba(15,23,42,.14),transparent);}' +
-      '.agy-acc-list::after{inset-block-end:0;margin-block-start:-10px;background:radial-gradient(farthest-side at 50% 100%,rgba(15,23,42,.14),transparent);}' +
+      '.agy-acc-list::before{inset-block-start:0;margin-block-end:-10px;background:radial-gradient(farthest-side at 50% 0,rgba(15,23,42,.16),transparent);}' +
+      '.agy-acc-list::after{inset-block-end:0;margin-block-start:-10px;background:radial-gradient(farthest-side at 50% 100%,rgba(15,23,42,.16),transparent);}' +
+      '#' + POPOVER_ID + '[data-mode="dark"] .agy-acc-list::before{background:radial-gradient(farthest-side at 50% 0,rgba(0,0,0,.42),transparent);}' +
+      '#' + POPOVER_ID + '[data-mode="dark"] .agy-acc-list::after{background:radial-gradient(farthest-side at 50% 100%,rgba(0,0,0,.42),transparent);}' +
       '@container scroll-state(scrollable:block-start){.agy-acc-list::before{opacity:1;}}' +
       '@container scroll-state(scrollable:block-end){.agy-acc-list::after{opacity:1;}}' +
       '.agy-acc-card{padding:8px 10px;border-radius:11px;background:var(--agy-card);border:1px solid var(--agy-line);transition:border-color .14s,background .14s;}' +

@@ -47,24 +47,39 @@ export function readDevToolsActivePortFile() {
 }
 
 export function findPortFromRunningProcess() {
-  if (process.platform !== 'win32') return null;
+  if (process.platform === 'win32') {
+    try {
+      const script =
+        "Get-CimInstance Win32_Process -Filter \"Name='Antigravity.exe'\" | Select-Object -ExpandProperty CommandLine";
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8', timeout: 3000, windowsHide: true },
+      );
+      const matches = out.matchAll(/--remote-debugging-port=(\d+)/gi);
+      for (const m of matches) {
+        const port = Number.parseInt(m[1], 10);
+        if (Number.isInteger(port) && port > 0 && port <= 65535) {
+          return port;
+        }
+      }
+    } catch {
+      // Ignore process inspection failure
+    }
+    return null;
+  }
   try {
-    const script =
-      "Get-CimInstance Win32_Process -Filter \"Name='Antigravity.exe'\" | Select-Object -ExpandProperty CommandLine";
-    const out = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { encoding: 'utf8', timeout: 3000, windowsHide: true },
-    );
-    const matches = out.matchAll(/--remote-debugging-port=(\d+)/gi);
-    for (const m of matches) {
-      const port = Number.parseInt(m[1], 10);
-      if (Number.isInteger(port) && port > 0 && port <= 65535) {
-        return port;
+    const out = execFileSync('ps', ['-ax', '-o', 'args='], { encoding: 'utf8', timeout: 2500 });
+    for (const line of out.split(/\r?\n/)) {
+      if (!/antigravity/i.test(line)) continue;
+      const m = line.match(/--remote-debugging-port=(\d+)/i);
+      if (m) {
+        const port = Number.parseInt(m[1], 10);
+        if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
       }
     }
   } catch {
-    // Ignore process inspection failure
+    // Ignore ps failure on non-POSIX environments
   }
   return null;
 }
@@ -186,7 +201,7 @@ export function isAntigravityAppTarget(target) {
   }
   if (/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(urlLower)) {
     if (/\bantigravity\b/i.test(title)) return true;
-    if (!title && /\/c\/[0-9a-f-]{16,}(?:[?#]|$)/i.test(urlLower)) return true;
+    if (/\/c\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:[?#]|$)/i.test(urlLower)) return true;
     return false;
   }
   return false;

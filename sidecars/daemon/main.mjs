@@ -39,6 +39,7 @@ const CLOUD_SYNC_INTERVAL_MS = 120000;
 const injectedTargets = new Set();
 const cleanedForeignIds = new Set();
 let stopping = false;
+let syncing = false;
 let timer = null;
 let lastCloudSyncAt = 0;
 let cloudRuntimeState = getPublicCloudStatus();
@@ -152,6 +153,16 @@ async function cleanupForeignWebTargets(port) {
 }
 
 async function syncOnce() {
+  if (stopping || syncing) return;
+  syncing = true;
+  try {
+    await runSyncCycle();
+  } finally {
+    syncing = false;
+  }
+}
+
+async function runSyncCycle() {
   if (stopping) return;
   if (hasDiskUpdate()) {
     stopping = true;

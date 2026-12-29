@@ -17,7 +17,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-for /f "tokens=1 delims=." %%v in ('node -p "process.versions.node"') do set NODE_MAJOR=%%v
+set "NODE_MAJOR=0"
+for /f "tokens=1 delims=." %%v in ('node -p "process.versions.node"') do set "NODE_MAJOR=%%v"
 if %NODE_MAJOR% LSS 22 (
   echo [错误] 当前 Node.js 主版本为 %NODE_MAJOR%，需要 Node.js 22 或更高版本。
   echo.

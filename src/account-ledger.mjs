@@ -391,18 +391,34 @@ export function loadLedger(ledgerPath = getDefaultLedgerPath()) {
   }
 }
 
+function pruneDeletedMap(deleted) {
+  if (!deleted || typeof deleted !== 'object') return {};
+  const keys = Object.keys(deleted);
+  if (keys.length <= 256) return deleted;
+  keys.sort((a, b) => (Date.parse(deleted[b] || '') || 0) - (Date.parse(deleted[a] || '') || 0));
+  const kept = {};
+  for (const k of keys.slice(0, 256)) kept[k] = deleted[k];
+  return kept;
+}
+
 export function saveLedger(ledger, ledgerPath = getDefaultLedgerPath()) {
   const dir = path.dirname(ledgerPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${ledgerPath}.${process.pid}.tmp`;
+  const rand = crypto.randomBytes(4).toString('hex');
+  const tmp = `${ledgerPath}.${process.pid}.${rand}.tmp`;
   const payload = {
     version: LEDGER_SCHEMA_VERSION,
     accounts: ledger.accounts || [],
-    deleted: ledger.deleted || {},
+    deleted: pruneDeletedMap(ledger.deleted || {}),
     watermarks: ledger.watermarks || {},
   };
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-  fs.renameSync(tmp, ledgerPath);
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.renameSync(tmp, ledgerPath);
+  } catch {
+    fs.copyFileSync(tmp, ledgerPath);
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 function pruneWatermarks(watermarks) {

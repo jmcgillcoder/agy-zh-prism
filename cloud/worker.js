@@ -1,4 +1,4 @@
-// agy-zh-prism Cloud v0.9.0 — 多号额度与 Token 云端看板（单文件 Cloudflare Worker）
+// agy-zh-prism Cloud v1.0.0 — 多号额度与 Token 云端看板（单文件 Cloudflare Worker）
 // 环境变量：SYNC_TOKEN (>=16位) · VIEW_PASSWORD (>=8位) · 可选 ALERT_WEBHOOK_URL · 绑定 DB (D1) 或 LEDGER_KV (KV)
 
 const COOKIE = '__Host-agy_qm';
@@ -198,7 +198,7 @@ export function mergeLedgerStates(remote, incomingAccounts = [], incomingDeleted
     map.set(a.id, a);
   }
 
-  for (const raw of incomingAccounts) {
+  for (const raw of (incomingAccounts || []).slice(0, 200)) {
     const inc = cleanAccount(raw);
     if (!inc) continue;
     const delAt = deleted[inc.id];
@@ -238,9 +238,33 @@ export function mergeLedgerStates(remote, incomingAccounts = [], incomingDeleted
     });
   }
 
+  const delKeys = Object.keys(deleted);
+  if (delKeys.length > 256) {
+    delKeys.sort((a, b) => (Date.parse(deleted[b] || '') || 0) - (Date.parse(deleted[a] || '') || 0));
+    for (const drop of delKeys.slice(256)) delete deleted[drop];
+  }
   const accounts = [...map.values()].slice(0, 128);
   const history = recordHourlyHistory(remote.history, accounts);
   return { ...remote, version: 1, accounts, deleted, history };
+}
+
+export function isSafeWebhookUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return false;
+  }
+  if (/^127\.|^10\.|^0\.|^169\.254\.|^192\.168\.|^172\.(?:1[6-9]|2\d|3[01])\./.test(host)) {
+    return false;
+  }
+  if (/^(?:fc|fd|fe80:)/i.test(host)) return false;
+  return true;
 }
 
 export function buildAlertRequest(webhookUrl, title, body, items = []) {
@@ -303,7 +327,7 @@ export function buildAlertRequest(webhookUrl, title, body, items = []) {
 export async function dispatchRecoveryAlerts(state, env, { fetchImpl = globalThis.fetch, nowMs = Date.now() } = {}) {
   const cfg = state.alert || { enabled: false, url: '', on5h: true, onWeekly: true };
   const targetUrl = (cfg.enabled && cfg.url) || env?.ALERT_WEBHOOK_URL || '';
-  if (!targetUrl || !/^https?:\/\/.+/.test(targetUrl) || typeof fetchImpl !== 'function') {
+  if (!targetUrl || !isSafeWebhookUrl(targetUrl) || typeof fetchImpl !== 'function') {
     return { sent: 0, items: [] };
   }
 
@@ -523,14 +547,15 @@ h1{margin:0;font-size:17px;font-weight:680;letter-spacing:-.3px}
 .c-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border-radius:13px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)}
 .c-stats{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;font-variant-numeric:tabular-nums}
 .c-pill{padding:3px 8px;border-radius:7px;background:var(--sub);border:1px solid var(--line)}
-.up{margin-top:18px;padding:14px 18px;border-radius:16px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)}
+.up{interpolate-size:allow-keywords;margin-top:18px;padding:14px 18px;border-radius:16px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)}
 .up-head{list-style:none;display:flex;align-items:center;justify-content:space-between;cursor:pointer;font-size:13.5px;font-weight:650;color:var(--ink)}
 .up-head-l{display:inline-flex;align-items:center;gap:7px}
 .up-head-l::before{content:"▸";display:inline-block;transition:rotate .18s ease}
 .up[open]>.up-head .up-head-l::before{rotate:90deg}
-.up::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout}
+.up::details-content{overflow:clip;contain:layout}
 .up:not([open])::details-content{block-size:0}
-@media(prefers-reduced-motion:no-preference){.up::details-content{transition:block-size .26s ease,content-visibility .26s ease;transition-behavior:allow-discrete}}
+.up[open]::details-content{block-size:auto}
+@media(prefers-reduced-motion:no-preference){.up::details-content{transition:block-size .24s ease,content-visibility .24s ease;transition-behavior:allow-discrete}}
 .up-list{margin-top:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:8px}
 .up-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:10px;background:var(--sub);border:1px solid var(--line);font-size:12px}
 .up-l{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
@@ -741,7 +766,7 @@ function render(){
     if(sortMode==='tokens')return(b.tokenStats?.totalTokens||0)-(a.tokenStats?.totalTokens||0);
     if(sortMode==='recent')return(Date.parse(b.observedAt||'')||0)-(Date.parse(a.observedAt||'')||0);
     if(sortMode==='email')return a.email.localeCompare(b.email);
-    return score(b,now)-score(a,now)||(Date.parse(b.observedAt||'')||0)-(Date.parse(a.observedAt||'')||0);
+    return score(b,now)-score(a,now)||secScore(b,now)-secScore(a,now)||(Date.parse(b.observedAt||'')||0)-(Date.parse(a.observedAt||'')||0);
   });
 
   const grid=$('grid');grid.className='grid'+(compact?' compact':'');grid.replaceChildren();
@@ -756,7 +781,7 @@ function render(){
       if(isTop1)hl.append(mk('span','top-b','首选'));
       if(a.pinned)hl.append(mk('span','pin-b','顶'));
       if(a.groupName)hl.append(mk('span','grp-b',a.groupName));
-      const ml=mk('span','mail',hideMail?mask(a.email):a.email);ml.onclick=()=>copyEmail(a.email);
+      const ml=mk('button','mail',hideMail?mask(a.email):a.email);ml.type='button';ml.title='点击复制邮箱';ml.setAttribute('aria-label','复制邮箱 '+a.email);ml.onclick=()=>copyEmail(a.email);
       hl.append(ml);
       if(hb)hl.append(mk('span','hb '+hb.c,hb.l));
       if(a.planName)hl.append(mk('span','badge',a.planName));
@@ -767,9 +792,9 @@ function render(){
         st.append(mk('span','c-pill',lbl+' 5H '+(f5.eff??'-')+'% / 周 '+(fw.eff??'-')+'%'));
       }
       if(a.tokenStats?.totalTokens)st.append(mk('span','c-pill','Tok '+fmtTok(a.tokenStats.totalTokens)));
-      const bC=mk('button','mini','复制');bC.onclick=()=>copyEmail(a.email);
-      const bH=mk('button','mini','趋势');bH.onclick=()=>openHistory(a);
-      const bE=mk('button','mini','编辑');bE.onclick=()=>openEdit(a);
+      const bC=mk('button','mini','复制');bC.type='button';bC.onclick=()=>copyEmail(a.email);
+      const bH=mk('button','mini','趋势');bH.type='button';bH.onclick=()=>openHistory(a);
+      const bE=mk('button','mini','编辑');bE.type='button';bE.onclick=()=>openEdit(a);
       st.append(bC,bH,bE);row.append(hl,st);grid.append(row);continue;
     }
 
@@ -856,6 +881,7 @@ $('ed-save').onclick=async()=>{
   await op({op:'meta',id:editAccId,groupName:$('ed-grp').value,note:$('ed-note').value,pinned:$('ed-pin').checked});
   $('dlg-edit').close();toast('已保存账号标签');
 };
+for(const id of['ed-grp','ed-note'])$(id).addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('ed-save').click();}});
 
 async function openHistory(a){
   histAccId=a.id;$('h-mail').textContent=hideMail?mask(a.email):a.email;
@@ -941,9 +967,13 @@ $('b-theme').onclick=()=>{theme=theme==='auto'?'dark':theme==='dark'?'light':'au
 $('b-mask').onclick=()=>{hideMail=!hideMail;localStorage.setItem('agy_c_mask',hideMail?'1':'0');render();};
 $('b-ref').onclick=load;
 applyTheme();load();
-setInterval(load,60000);
-setInterval(()=>{if(!document.hidden&&!document.querySelector('dialog[open]'))render();},15000);
-setInterval(()=>{if(!document.hidden&&accounts.length)render();},10000);
+setInterval(()=>{if(!document.hidden&&!document.querySelector('dialog[open]'))load();},60000);
+setInterval(()=>{
+  if(document.hidden||!accounts.length||document.querySelector('dialog[open]'))return;
+  if(delArmId&&Date.now()-delArmAt<3500)return;
+  if($('grid')?.contains(document.activeElement))return;
+  render();
+},15000);
 </script></body></html>`;
 
 export default {
@@ -957,7 +987,10 @@ export default {
     }
 
     if (!env.SYNC_TOKEN || env.SYNC_TOKEN.length < 16 || !env.VIEW_PASSWORD || env.VIEW_PASSWORD.length < 8) {
-      return resp('请配置环境变量 SYNC_TOKEN (>=16位) 与 VIEW_PASSWORD (>=8位)，并绑定 DB 或 LEDGER_KV', 503);
+      return resp('请先在 Cloudflare Worker「设置 -> 变量和机密」中配置 SYNC_TOKEN（>=16位）与 VIEW_PASSWORD（>=8位），然后重新部署。', 503, { 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    if (!env.DB && !env.LEDGER_KV) {
+      return resp('请先在 Cloudflare Worker「设置 -> 绑定」中添加 D1 数据库（变量名 DB）或 KV 命名空间（变量名 LEDGER_KV），然后重新部署。', 503, { 'Content-Type': 'text/plain; charset=utf-8' });
     }
 
     if (p === '/api/sync') {
@@ -1015,7 +1048,10 @@ export default {
       let body;
       try { body = await request.json(); } catch { return json({ ok: false, error: 'invalid json' }, 400); }
       const urlStr = String(body?.url || '').trim();
-      if (urlStr && !/^https?:\/\/.+/.test(urlStr)) return json({ ok: false, error: 'URL 必须以 http:// 或 https:// 开头' }, 400);
+      if (urlStr && !isSafeWebhookUrl(urlStr)) return json({ ok: false, error: '推送地址必须是公网可访问的 http:// 或 https:// URL' }, 400);
+      if (Boolean(body?.enabled) && !urlStr && !env.ALERT_WEBHOOK_URL) {
+        return json({ ok: false, error: '启用提醒前请先填写推送地址' }, 400);
+      }
       const state = await readState(env);
       state.alert = { enabled: Boolean(body?.enabled), url: urlStr.slice(0, 512), on5h: body?.on5h !== false, onWeekly: body?.onWeekly !== false };
       await writeState(env, state);
@@ -1027,7 +1063,7 @@ export default {
       try { body = await request.json(); } catch { return json({ ok: false, error: 'invalid json' }, 400); }
       const state = await readState(env);
       const targetUrl = String(body?.url || state.alert?.url || env.ALERT_WEBHOOK_URL || '').trim();
-      if (!/^https?:\/\/.+/.test(targetUrl)) return json({ ok: false, error: '请先填写有效的推送 URL' }, 400);
+      if (!isSafeWebhookUrl(targetUrl)) return json({ ok: false, error: '请填写有效的公网 http:// 或 https:// 推送 URL' }, 400);
       try {
         const req = buildAlertRequest(targetUrl, 'Antigravity 额度提醒测试', '推送通道已联通，账号 5H 或周限额恢复时将自动通知。');
         const r = await fetch(req.url, { ...req.init, signal: AbortSignal.timeout(6000) });

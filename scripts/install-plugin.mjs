@@ -73,7 +73,11 @@ if (isMain) {
       console.log(res.existed ? `[已卸载] 插件目录已清理: ${res.targetDir}` : `[提示] 未发现已安装目录: ${res.targetDir}`);
       if (res.shortcutRes && Array.isArray(res.shortcutRes.results)) {
         for (const item of res.shortcutRes.results) {
-          console.log(`[快捷方式] ${item.changed ? '已还原参数' : '无需还原'}: ${item.path}`);
+          if (item.ok === false) {
+            console.log(`[快捷方式] 跳过无权限项: ${item.path}`);
+          } else {
+            console.log(`[快捷方式] ${item.changed ? '已还原参数' : '无需还原'}: ${item.path}`);
+          }
         }
       }
       console.log('如需立刻清理当前已打开窗口的注入界面，可运行: npm run remove');
@@ -86,7 +90,11 @@ if (isMain) {
       console.log(`[安装完成] agy-zh-prism 已同步至: ${res.targetDir}`);
       if (res.shortcutRes && Array.isArray(res.shortcutRes.results) && res.shortcutRes.results.length > 0) {
         for (const item of res.shortcutRes.results) {
-          console.log(`[快捷方式] ${item.changed ? '已补齐调试参数' : '已包含调试参数'}: ${item.path}`);
+          if (item.ok === false) {
+            console.log(`[快捷方式] 跳过无权限项: ${item.path}`);
+          } else {
+            console.log(`[快捷方式] ${item.changed ? '已补齐调试参数' : '已包含调试参数'}: ${item.path}`);
+          }
         }
       } else if (process.platform === 'win32') {
         console.log('[提示] 未在桌面或开始菜单找到 Antigravity 快捷方式，请手动为启动快捷方式附加 --remote-debugging-port=0');

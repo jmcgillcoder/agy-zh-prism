@@ -273,89 +273,106 @@ async function cmdWatch(explicitPort, intervalMs) {
     `前台自动注入已启动（每 ${intervalMs}ms 检查一次，按 Ctrl+C 停止）...`,
   );
   const injectedTargets = new Set();
+  let ticking = false;
 
   const tick = async () => {
-    const found = await discoverCdpPort(explicitPort);
-    if (!found) {
-      injectedTargets.clear();
-      return;
-    }
-    let targets = [];
+    if (ticking) return;
+    ticking = true;
     try {
-      targets = await listPageTargets(found.port);
-    } catch {
-      return;
-    }
-
-    const activeIds = new Set(targets.map((t) => t.id));
-    for (const id of injectedTargets) {
-      if (!activeIds.has(id)) injectedTargets.delete(id);
-    }
-
-    const ledger = loadLedger();
-    for (const target of targets) {
-      const cascadeId = extractCascadeIdFromUrl(target.url);
-      const snapshot = await fetchTelemetrySnapshot({ cascadeId }).catch(() => null);
-      let activeAccountId = null;
-      let dirty = false;
-      if (snapshot) {
-        const up = upsertAccountFromSnapshot(ledger, snapshot);
-        activeAccountId = up.activeAccountId;
-        if (up.changed) dirty = true;
+      const found = await discoverCdpPort(explicitPort);
+      if (!found) {
+        injectedTargets.clear();
+        return;
       }
-      const client = new CdpClient(target.webSocketDebuggerUrl);
+      await cleanupStrayForeignTargets(found.port);
+      let targets = [];
       try {
-        await client.connect();
-        const ops = await client
-          .evaluate('window.__AGY_ZH__?.drainLedgerOps ? window.__AGY_ZH__.drainLedgerOps() : []')
-          .catch(() => []);
-        if (Array.isArray(ops) && ops.length > 0 && applyLedgerOps(ledger, ops)) {
-          dirty = true;
-        }
-        if (dirty) saveLedger(ledger);
-        const ledgerPayload = { activeAccountId, accounts: ledger.accounts };
-        const cloudStatus = getPublicCloudStatus({ accountCount: ledger.accounts.length });
-        const existing = await client.evaluate(
-          'window.__AGY_ZH__ ? window.__AGY_ZH__.version : null',
-        );
-        if (existing !== RUNTIME_VERSION) {
-          const script = buildClientScript({
-            defaultEnabled: true,
-            showToggle: true,
-            initialMetrics: snapshot,
-            initialLedger: ledgerPayload,
-            initialCloudStatus: cloudStatus,
-          });
-          await client.send('Page.enable');
-          const persisted = await client.send(
-            'Page.addScriptToEvaluateOnNewDocument',
-            { source: script },
-          );
-          const res = await client.evaluate(script);
-          if (persisted?.identifier) {
-            await client.evaluate(
-              `window.__AGY_ZH_PERSIST_ID__ = ${JSON.stringify(persisted.identifier)};`,
-            );
-          }
-          console.log(
-            `[${new Date().toLocaleTimeString()}] 已注入窗口「${target.title || target.url}」（译 ${res?.stats?.totalTranslated ?? 0} 处）`,
-          );
-        } else {
-          if (snapshot) {
-            await client.evaluate(
-              `if (window.__AGY_ZH__?.updateMetrics) window.__AGY_ZH__.updateMetrics(${JSON.stringify(snapshot)});`,
-            );
-          }
-          await client.evaluate(
-            `if (window.__AGY_ZH__?.updateLedger) window.__AGY_ZH__.updateLedger(${JSON.stringify(ledgerPayload)});`,
-          );
-        }
-        injectedTargets.add(target.id);
+        targets = await listPageTargets(found.port);
       } catch {
-        // Retry on next tick
-      } finally {
-        client.close();
+        return;
       }
+
+      const activeIds = new Set(targets.map((t) => t.id));
+      for (const id of injectedTargets) {
+        if (!activeIds.has(id)) injectedTargets.delete(id);
+      }
+
+      const ledger = loadLedger();
+      for (const target of targets) {
+        const cascadeId = extractCascadeIdFromUrl(target.url);
+        const snapshot = await fetchTelemetrySnapshot({ cascadeId }).catch(() => null);
+        let activeAccountId = null;
+        let dirty = false;
+        if (snapshot) {
+          const up = upsertAccountFromSnapshot(ledger, snapshot);
+          activeAccountId = up.activeAccountId;
+          if (up.changed) dirty = true;
+        }
+        const client = new CdpClient(target.webSocketDebuggerUrl);
+        try {
+          await client.connect();
+          const ops = await client
+            .evaluate('window.__AGY_ZH__?.drainLedgerOps ? window.__AGY_ZH__.drainLedgerOps() : []')
+            .catch(() => []);
+          if (Array.isArray(ops) && ops.length > 0 && applyLedgerOps(ledger, ops)) {
+            dirty = true;
+          }
+          if (dirty) saveLedger(ledger);
+          const ledgerPayload = { activeAccountId, accounts: ledger.accounts };
+          const cloudStatus = getPublicCloudStatus({ accountCount: ledger.accounts.length });
+          const existing = await client.evaluate(
+            'window.__AGY_ZH__ ? window.__AGY_ZH__.version : null',
+          );
+          if (existing !== RUNTIME_VERSION) {
+            const script = buildClientScript({
+              defaultEnabled: true,
+              showToggle: true,
+              initialMetrics: snapshot,
+              initialLedger: ledgerPayload,
+              initialCloudStatus: cloudStatus,
+            });
+            await client.send('Page.enable');
+            const prevId = await client.evaluate('window.__AGY_ZH_PERSIST_ID__ || null');
+            if (typeof prevId === 'string' && prevId) {
+              try {
+                await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId });
+              } catch {}
+            }
+            const persisted = await client.send(
+              'Page.addScriptToEvaluateOnNewDocument',
+              { source: script },
+            );
+            const res = await client.evaluate(script);
+            if (persisted?.identifier) {
+              await client.evaluate(
+                `window.__AGY_ZH_PERSIST_ID__ = ${JSON.stringify(persisted.identifier)};`,
+              );
+            }
+            console.log(
+              `[${new Date().toLocaleTimeString()}] 已注入窗口「${target.title || target.url}」（译 ${res?.stats?.totalTranslated ?? 0} 处）`,
+            );
+          } else {
+            if (snapshot) {
+              await client.evaluate(
+                `if (window.__AGY_ZH__?.updateMetrics) window.__AGY_ZH__.updateMetrics(${JSON.stringify(snapshot)});`,
+              );
+            }
+            await client.evaluate(
+              `if (window.__AGY_ZH__?.updateLedger) window.__AGY_ZH__.updateLedger(${JSON.stringify(ledgerPayload)});`,
+            );
+            await client.evaluate(
+              `if (window.__AGY_ZH__?.updateCloudStatus) window.__AGY_ZH__.updateCloudStatus(${JSON.stringify(cloudStatus)});`,
+            );
+          }
+          injectedTargets.add(target.id);
+        } catch {
+          // Retry on next tick
+        } finally {
+          client.close();
+        }
+      }
+    } finally {
+      ticking = false;
     }
   };
 
@@ -374,6 +391,10 @@ function cmdShortcut(mode) {
     return;
   }
   for (const item of res.results) {
+    if (item.ok === false) {
+      console.log(`[跳过] ${item.path} (${item.error || '无写入权限'})`);
+      continue;
+    }
     const tag = item.changed ? '已更新' : '无需变更';
     console.log(`[${tag}] ${item.path}`);
     console.log(`  参数: "${item.before}" -> "${item.after}"`);
@@ -420,16 +441,16 @@ function cmdCloudClear() {
 }
 
 function printHelp() {
-  console.log(`agy-zh-prism (${RUNTIME_VERSION}) - Antigravity 纯中文无损汉化与多号额度监控
+  console.log(`agy-zh-prism (${RUNTIME_VERSION}) - Antigravity 主题、监控、多号额度与可选中文界面
 
 用法:
   npm run status             检查运行状态、CDP 端口、云端同步与挂载统计
-  npm run install:plugin     部署为 Antigravity 原生插件并补齐快捷方式参数
-  npm run inject             向当前 Antigravity 窗口热注入
-  npm run watch              前台监听新窗口/重启并自动注入
-  npm run remove             无损还原界面并卸载悬浮条
+  npm run install:plugin     安装为 Antigravity 原生插件并补齐快捷方式参数
+  npm run inject             向当前 Antigravity 窗口立即刷新注入
+  npm run watch              前台监听新窗口并自动注入
+  npm run remove             移除当前窗口注入并还原界面
   npm run cloud:config       配置 Cloudflare Worker 云端看板同步 (--url=... --token=...)
-  npm run cloud:sync         立即手动双向同步一次本地与云端多号额度
+  npm run cloud:sync         立即双向同步一次本地与云端多号额度
   npm run cloud:clear        清除云端配置，切回纯本地模式`);
 }
 

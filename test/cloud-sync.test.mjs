@@ -6,6 +6,7 @@ import path from 'node:path';
 import worker, {
   buildAlertRequest,
   dispatchRecoveryAlerts,
+  isSafeWebhookUrl,
   mergeLedgerStates,
   recordHourlyHistory,
 } from '../cloud/worker.js';
@@ -352,4 +353,82 @@ test('cloud config save, token preservation, public status sanitization, and cle
   } finally {
     fs.rmSync(tmpCfg, { force: true });
   }
+});
+
+test('Worker guards missing bindings with UTF-8 503, blocks SSRF alert URLs, and compiles inline dashboard JS', async () => {
+  // Missing secrets -> 503 with UTF-8 header
+  const rNoSec = await worker.fetch(new Request('https://qm.example.com/'), {});
+  assert.equal(rNoSec.status, 503);
+  assert.ok((rNoSec.headers.get('content-type') || '').includes('charset=utf-8'));
+
+  // Secrets present but missing DB/LEDGER_KV -> friendly UTF-8 503 instead of uncaught throw
+  const rNoDb = await worker.fetch(new Request('https://qm.example.com/'), {
+    SYNC_TOKEN: 'test-sync-token-0123456789abcdef',
+    VIEW_PASSWORD: 'my-secret-password',
+  });
+  assert.equal(rNoDb.status, 503);
+  assert.ok((await rNoDb.text()).includes('LEDGER_KV'));
+
+  // SSRF / private IP guard on webhook URLs
+  assert.equal(isSafeWebhookUrl('https://api.day.app/demoKey'), true);
+  assert.equal(isSafeWebhookUrl('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1'), true);
+  assert.equal(isSafeWebhookUrl('http://127.0.0.1:8080/hook'), false);
+  assert.equal(isSafeWebhookUrl('http://localhost/hook'), false);
+  assert.equal(isSafeWebhookUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isSafeWebhookUrl('http://192.168.1.10/hook'), false);
+  assert.equal(isSafeWebhookUrl('http://10.0.0.1/hook'), false);
+  assert.equal(isSafeWebhookUrl('http://[::1]/hook'), false);
+  assert.equal(isSafeWebhookUrl('file:///etc/passwd'), false);
+  assert.equal(isSafeWebhookUrl('not-a-url'), false);
+
+  // Authenticated /api/alert rejects private URLs and empty-URL enablement
+  const env = createMockKvEnv();
+  const rLogin = await worker.fetch(
+    new Request('https://qm.example.com/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `password=${encodeURIComponent(env.VIEW_PASSWORD)}`,
+    }),
+    env,
+  );
+  const cookie = (rLogin.headers.get('set-cookie') || '').split(';')[0];
+
+  const rSsrf = await worker.fetch(
+    new Request('https://qm.example.com/api/alert', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, url: 'http://127.0.0.1:8080/x' }),
+    }),
+    env,
+  );
+  assert.equal(rSsrf.status, 400);
+
+  const rEmptyEn = await worker.fetch(
+    new Request('https://qm.example.com/api/alert', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, url: '' }),
+    }),
+    env,
+  );
+  assert.equal(rEmptyEn.status, 400);
+
+  // Dashboard inline <script> compiles with zero syntax errors and zero innerHTML
+  const rDash = await worker.fetch(
+    new Request('https://qm.example.com/', { headers: { Cookie: cookie } }),
+    env,
+  );
+  const html = await rDash.text();
+  const m = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m && m[1], 'dashboard inline script must exist');
+  assert.equal(m[1].includes('innerHTML'), false);
+  assert.doesNotThrow(() => new Function(m[1]));
+
+  // mergeLedgerStates caps deleted tombstones at 256 entries
+  const manyDeleted = {};
+  for (let i = 0; i < 300; i += 1) {
+    manyDeleted[i.toString(16).padStart(16, '0')] = new Date(Date.now() - i * 60000).toISOString();
+  }
+  const capped = mergeLedgerStates({ version: 1, accounts: [], deleted: {} }, [], manyDeleted, 2);
+  assert.equal(Object.keys(capped.deleted).length, 256);
 });

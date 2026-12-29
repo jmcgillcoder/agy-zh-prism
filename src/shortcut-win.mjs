@@ -13,7 +13,15 @@ export function findWindowsAntigravityShortcuts() {
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const roots = [
     path.join(home, 'Desktop'),
+    path.join(home, 'OneDrive', 'Desktop'),
+    path.join(home, 'OneDrive', '桌面'),
+    process.env.OneDrive ? path.join(process.env.OneDrive, 'Desktop') : null,
+    process.env.OneDrive ? path.join(process.env.OneDrive, '桌面') : null,
+    process.env.PUBLIC ? path.join(process.env.PUBLIC, 'Desktop') : null,
     path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    process.env.ProgramData
+      ? path.join(process.env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs')
+      : null,
     path.join(
       appData,
       'Microsoft',
@@ -22,7 +30,7 @@ export function findWindowsAntigravityShortcuts() {
       'User Pinned',
       'TaskBar',
     ),
-  ];
+  ].filter(Boolean);
 
   const found = [];
   const walk = (dir, depth = 0) => {
@@ -66,6 +74,7 @@ export function computeRestoredArgs(currentArgs) {
 
 function editShortcutViaPowerShell(lnkPath, mode) {
   const psScript = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $path = $env:AGY_LNK_PATH
 $mode = $env:AGY_LNK_MODE
 $shell = New-Object -ComObject WScript.Shell
@@ -120,11 +129,23 @@ export function updateAntigravityShortcuts(mode) {
 
   const shortcuts = findWindowsAntigravityShortcuts();
   const results = shortcuts.map((lnkPath) => {
-    const res = editShortcutViaPowerShell(lnkPath, mode);
-    return {
-      ...res,
-      changed: res.before.trim() !== res.after.trim(),
-    };
+    try {
+      const res = editShortcutViaPowerShell(lnkPath, mode);
+      return {
+        ...res,
+        ok: true,
+        changed: res.before.trim() !== res.after.trim(),
+      };
+    } catch (err) {
+      return {
+        path: lnkPath,
+        before: '',
+        after: '',
+        ok: false,
+        changed: false,
+        error: err?.message || '无法写入快捷方式',
+      };
+    }
   });
 
   return { supported: true, results };
