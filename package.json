@@ -1,6 +1,6 @@
 {
   "name": "agy-zh-prism",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "license": "GPL-3.0-only",
   "description": "Antigravity 光学主题、代码审阅、实时吞吐监控与多号云端额度插件（零依赖原生 sidecar + 插件内云同步配置）",
   "type": "module",

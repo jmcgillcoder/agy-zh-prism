@@ -1,7 +1,7 @@
 import { EXACT_MAP, PATTERN_RULES } from './zh-dict.mjs';
 import { ACCENT_PRESETS, buildOpticalThemeCss, THEME_PRESETS } from './themes.mjs';
 
-export const RUNTIME_VERSION = '0.8.1';
+export const RUNTIME_VERSION = '0.8.2';
 
 export function buildClientScript(options = {}) {
   const defaultEnabled = options.defaultEnabled !== false;
@@ -880,32 +880,43 @@ export function buildClientScript(options = {}) {
       ctxTrackFillEl.style.background = pct >= 85 ? '#ef4444' : pct >= 60 ? '#f59e0b' : 'var(--agy-acc, #38bdf8)';
     }
     if (!u && !q) {
-      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '监控面板'));
+      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '监控'));
       return;
     }
 
+    const isInline = dockEl?.getAttribute?.('data-pos') === 'composer';
     const segs = [];
-    if (u?.lastTokPerSec !== null && u?.lastTokPerSec !== undefined) segs.push({ cls: 'agy-m-spd', text: u.lastTokPerSec + ' t/s' });
-    else if (u?.avgTokPerSec !== null && u?.avgTokPerSec !== undefined) segs.push({ cls: 'agy-m-spd', text: '均 ' + u.avgTokPerSec + ' t/s' });
-    if (u?.contextPct !== null && u?.contextPct !== undefined) {
-      const cCls = u.contextPct >= 85 ? 'agy-m-red' : u.contextPct >= 60 ? 'agy-m-amber' : 'agy-m-ctx';
-      segs.push({ cls: cCls, text: '上下文 ' + u.contextPct + '%' });
-    }
-    if (!prefs.compactDock) {
-      if (u?.lastCacheHitRate !== null && u?.lastCacheHitRate !== undefined) segs.push({ cls: 'agy-m-cache', text: '缓存 ' + u.lastCacheHitRate + '%', opt: true });
-      if (q?.activeQuota) {
-        const fh = q.activeQuota.fiveHour, wk = q.activeQuota.weekly;
-        if (fh && wk) segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '% / 周 ' + Math.round(wk.remainingPct) + '%', opt: true });
-        else if (fh) segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '%', opt: true });
+    if (q?.activeQuota && !prefs.compactDock) {
+      const fh = q.activeQuota.fiveHour, wk = q.activeQuota.weekly;
+      if (fh && wk) {
+        segs.push({
+          cls: 'agy-m-quota',
+          text: isInline ? '5H ' + Math.round(fh.remainingPct) + '%/周 ' + Math.round(wk.remainingPct) + '%' : '5H ' + Math.round(fh.remainingPct) + '% / 周 ' + Math.round(wk.remainingPct) + '%',
+          tier: 'sm',
+        });
+      } else if (fh) {
+        segs.push({ cls: 'agy-m-quota', text: '5H ' + Math.round(fh.remainingPct) + '%', tier: 'sm' });
       }
     }
+    if (u?.lastTokPerSec !== null && u?.lastTokPerSec !== undefined) {
+      segs.push({ cls: 'agy-m-spd', text: u.lastTokPerSec + ' t/s', tier: 'xs' });
+    } else if (u?.avgTokPerSec !== null && u?.avgTokPerSec !== undefined) {
+      segs.push({ cls: 'agy-m-spd', text: '均 ' + u.avgTokPerSec + ' t/s', tier: 'xs' });
+    }
+    if (!prefs.compactDock && u?.lastCacheHitRate !== null && u?.lastCacheHitRate !== undefined) {
+      segs.push({ cls: 'agy-m-cache', text: '缓存 ' + u.lastCacheHitRate + '%', tier: 'md' });
+    }
+    if (u?.contextPct !== null && u?.contextPct !== undefined) {
+      const cCls = u.contextPct >= 85 ? 'agy-m-red' : u.contextPct >= 60 ? 'agy-m-amber' : 'agy-m-ctx';
+      segs.push({ cls: cCls, text: isInline ? u.contextPct + '%' : '上下文 ' + u.contextPct + '%', tier: 'core' });
+    }
     if (segs.length === 0) {
-      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '监控面板'));
+      metricsBtnEl.appendChild(mk('span', 'agy-m-dim', '监控'));
       return;
     }
     for (let i = 0; i < segs.length; i += 1) {
-      const optCls = segs[i].opt ? ' agy-m-opt' : '';
-      metricsBtnEl.appendChild(mk('span', 'agy-m-item ' + segs[i].cls + optCls, segs[i].text));
+      const tierCls = segs[i].tier ? ' agy-t-' + segs[i].tier : '';
+      metricsBtnEl.appendChild(mk('span', 'agy-m-item ' + segs[i].cls + tierCls, segs[i].text));
     }
   }
 
@@ -1434,13 +1445,18 @@ export function buildClientScript(options = {}) {
     const pSec = mk('div', 'agy-set-sec');
     pSec.appendChild(mk('div', 'agy-p-k', '用量信息条位置'));
     const pRow = mk('div', 'agy-acc-pills');
-    for (const [posKey, posLbl] of [['composer', '聊天框上方（原版）'], ['topbar', '顶部标题栏']]) {
+    for (const [posKey, posLbl] of [
+      ['composer', '聊天框内（原版）'],
+      ['composer_top', '聊天框上方'],
+      ['topbar', '顶部标题栏'],
+    ]) {
       const btn = mk('button', 'agy-acc-pill' + ((prefs.dockPos || 'composer') === posKey ? ' is-on' : ''), posLbl);
       btn.type = 'button';
       btn.addEventListener('click', () => {
         prefs.dockPos = posKey;
         savePrefs();
         positionDock();
+        syncMetricsBar();
         renderPopover();
       });
       pRow.appendChild(btn);
@@ -1734,6 +1750,23 @@ export function buildClientScript(options = {}) {
     renderPopover();
   }
 
+  function findVisibleComposerFooter() {
+    if (typeof doc.querySelectorAll !== 'function') return null;
+    const vw = Number(win.innerWidth) || 0;
+    const vh = Number(win.innerHeight) || 0;
+    const nodes = doc.querySelectorAll('.agy-composer-footer, [data-testid="input-box-bottom-toolbar"]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const el = nodes[i];
+      if (!el || el.closest?.('.agy-home, aside, [hidden], [inert]')) continue;
+      const r = el.getBoundingClientRect?.();
+      if (!r || r.width < 180 || r.height < 20) continue;
+      if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) continue;
+      if (vw > 0 && (r.right <= 0 || r.left >= vw)) continue;
+      return el;
+    }
+    return null;
+  }
+
   function findVisibleComposerBox() {
     if (typeof doc.querySelectorAll !== 'function') return null;
     const vw = Number(win.innerWidth) || 0;
@@ -1750,7 +1783,39 @@ export function buildClientScript(options = {}) {
     return null;
   }
 
-  function bindComposerResizeObserver(box) {
+  function safeMountDockInFooter(footer) {
+    if (!footer || !dockEl) return false;
+    const kids = Array.from(footer.children || []).filter((c) => c !== dockEl);
+    const rightGroup = kids.length >= 2 ? kids[kids.length - 1] : null;
+    if (dockEl.parentNode === footer && (!rightGroup || dockEl.nextElementSibling === rightGroup)) {
+      return true;
+    }
+    isApplying = true;
+    try {
+      if (rightGroup && typeof footer.insertBefore === 'function') {
+        footer.insertBefore(dockEl, rightGroup);
+      } else {
+        footer.appendChild(dockEl);
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      isApplying = false;
+    }
+  }
+
+  function ensureDockInBody() {
+    if (!dockEl || !doc.body || dockEl.parentNode === doc.body) return;
+    isApplying = true;
+    try {
+      doc.body.appendChild(dockEl);
+    } finally {
+      isApplying = false;
+    }
+  }
+
+  function bindComposerResizeObserver(targetEl) {
     if (typeof win.ResizeObserver !== 'function') return;
     if (!dockResizeObserver) {
       dockResizeObserver = new win.ResizeObserver(() => scheduleDockPosition());
@@ -1758,11 +1823,11 @@ export function buildClientScript(options = {}) {
         try { dockResizeObserver.observe(doc.body); } catch {}
       }
     }
-    if (observedComposerEl !== box) {
+    if (observedComposerEl !== targetEl) {
       if (observedComposerEl) {
         try { dockResizeObserver.unobserve(observedComposerEl); } catch {}
       }
-      observedComposerEl = box || null;
+      observedComposerEl = targetEl || null;
       if (observedComposerEl) {
         try { dockResizeObserver.observe(observedComposerEl); } catch {}
       }
@@ -1784,43 +1849,79 @@ export function buildClientScript(options = {}) {
     }
   }
 
+  function positionPopoverAboveRect(anchorRect) {
+    if (!popoverEl || !anchorRect) return;
+    const vw = Number(win.innerWidth) || 0;
+    const vh = Number(win.innerHeight) || 0;
+    const popW = Math.min(396, Math.max(280, vw - 24));
+    const popLeft = Math.max(12, Math.min(vw - popW - 12, Math.round(anchorRect.right - popW)));
+    const bottomPx = Math.max(12, Math.round(vh - anchorRect.top + 8));
+    popoverEl.setAttribute('data-pos', 'composer');
+    popoverEl.style.top = 'auto';
+    popoverEl.style.bottom = bottomPx + 'px';
+    popoverEl.style.left = popLeft + 'px';
+    popoverEl.style.right = 'auto';
+    popoverEl.style.maxHeight = Math.max(240, Math.round(anchorRect.top - 20)) + 'px';
+  }
+
   function positionDock() {
     if (!dockEl || !win) return;
     const html = doc.documentElement;
     const vw = Number(win.innerWidth) || 0;
     const vh = Number(win.innerHeight) || 0;
-    const wantComposer = (prefs.dockPos || 'composer') === 'composer';
-    const box = wantComposer ? findVisibleComposerBox() : null;
-    bindComposerResizeObserver(box);
+    const mode = prefs.dockPos || 'composer';
+    const prevPos = dockEl.getAttribute('data-pos');
 
-    if (box) {
-      if (html) html.setAttribute('data-agy-dock-pos', 'composer');
-      dockEl.setAttribute('data-pos', 'composer');
-      if (popoverEl) popoverEl.setAttribute('data-pos', 'composer');
-      const r = box.getBoundingClientRect();
-      const leftPx = Math.max(8, Math.round(r.left));
-      const topPx = Math.max(8, Math.round(r.top));
-      const widthPx = Math.max(200, Math.round(r.width));
-      dockEl.style.left = leftPx + 'px';
-      dockEl.style.top = topPx + 'px';
-      dockEl.style.width = widthPx + 'px';
-      dockEl.style.right = 'auto';
-      if (widthPx < 480) dockEl.setAttribute('data-narrow', '1');
-      else dockEl.removeAttribute('data-narrow');
-      if (widthPx < 360) dockEl.setAttribute('data-tiny', '1');
-      else dockEl.removeAttribute('data-tiny');
-
-      if (popoverEl) {
-        const popW = Math.min(396, Math.max(280, vw - 24));
-        const popLeft = Math.max(12, Math.min(vw - popW - 12, Math.round(leftPx + Math.max(0, (widthPx - popW) / 2))));
-        const bottomPx = Math.max(12, Math.round(vh - topPx + 6));
-        popoverEl.style.top = 'auto';
-        popoverEl.style.bottom = bottomPx + 'px';
-        popoverEl.style.left = popLeft + 'px';
-        popoverEl.style.right = 'auto';
-        popoverEl.style.maxHeight = Math.max(240, Math.round(topPx - 20)) + 'px';
+    if (mode === 'composer') {
+      const footer = findVisibleComposerFooter();
+      if (footer && safeMountDockInFooter(footer)) {
+        bindComposerResizeObserver(footer);
+        if (html) html.removeAttribute('data-agy-dock-pos');
+        dockEl.setAttribute('data-pos', 'composer');
+        dockEl.style.left = '';
+        dockEl.style.top = '';
+        dockEl.style.right = '';
+        dockEl.style.width = '';
+        const fr = footer.getBoundingClientRect();
+        const fw = Math.round(fr.width || 0);
+        const tier = fw < 460 ? 'xs' : fw < 580 ? 'sm' : fw < 720 ? 'md' : 'lg';
+        dockEl.setAttribute('data-tier', tier);
+        dockEl.removeAttribute('data-narrow');
+        dockEl.removeAttribute('data-tiny');
+        if (prevPos !== 'composer') syncMetricsBar();
+        const dr = dockEl.getBoundingClientRect?.() || fr;
+        positionPopoverAboveRect(dr.width > 0 ? dr : fr);
+        return;
       }
-      return;
+    }
+
+    ensureDockInBody();
+    dockEl.removeAttribute('data-tier');
+
+    if (mode === 'composer_top') {
+      const box = findVisibleComposerBox();
+      bindComposerResizeObserver(box);
+      if (box) {
+        if (html) html.setAttribute('data-agy-dock-pos', 'composer_top');
+        dockEl.setAttribute('data-pos', 'composer_top');
+        const r = box.getBoundingClientRect();
+        const leftPx = Math.max(8, Math.round(r.left));
+        const topPx = Math.max(8, Math.round(r.top));
+        const widthPx = Math.max(200, Math.round(r.width));
+        dockEl.style.left = leftPx + 'px';
+        dockEl.style.top = topPx + 'px';
+        dockEl.style.width = widthPx + 'px';
+        dockEl.style.right = 'auto';
+        if (widthPx < 480) dockEl.setAttribute('data-narrow', '1');
+        else dockEl.removeAttribute('data-narrow');
+        if (widthPx < 360) dockEl.setAttribute('data-tiny', '1');
+        else dockEl.removeAttribute('data-tiny');
+        if (prevPos !== 'composer_top') syncMetricsBar();
+        positionPopoverAboveRect({ left: leftPx, right: leftPx + widthPx, top: topPx, bottom: topPx + 26, width: widthPx });
+        return;
+      }
+    } else {
+      bindComposerResizeObserver(null);
     }
 
     if (html) html.removeAttribute('data-agy-dock-pos');
@@ -1830,6 +1931,7 @@ export function buildClientScript(options = {}) {
     dockEl.style.left = 'auto';
     dockEl.style.top = '11px';
     dockEl.style.width = 'auto';
+    if (prevPos !== 'topbar') syncMetricsBar();
 
     let rightPx = 204;
     if (vw > 0 && typeof doc.querySelectorAll === 'function') {
@@ -1875,7 +1977,7 @@ export function buildClientScript(options = {}) {
     style.textContent =
       '@keyframes agyPopIn{from{opacity:0;transform:translateY(-5px) scale(.985)}to{opacity:1;transform:none}}' +
       '@keyframes agyPopUp{from{opacity:0;transform:translateY(5px) scale(.985)}to{opacity:1;transform:none}}' +
-      'html[data-agy-dock-pos="composer"] [data-testid="agent-input-box"]{padding-top:30px !important;}' +
+      'html[data-agy-dock-pos="composer_top"] [data-testid="agent-input-box"]{padding-top:30px !important;}' +
       '#' + DOCK_ID + '[data-mode="dark"],#' + POPOVER_ID + '[data-mode="dark"],.agy-toast[data-mode="dark"]{' +
       '--agy-bg:rgba(15,23,42,0.88);--agy-pop:rgba(13,18,30,0.97);--agy-card:rgba(30,41,59,0.68);--agy-sub:rgba(15,23,42,0.62);' +
       '--agy-ink:#f8fafc;--agy-ink2:#cbd5e1;--agy-mut:#94a3b8;--agy-line:rgba(148,163,184,0.2);--agy-acc:#38bdf8;' +
@@ -1893,10 +1995,20 @@ export function buildClientScript(options = {}) {
       'font:500 11.5px/1 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
       'backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:var(--agy-shadow);user-select:none;' +
       '}' +
-      '#' + DOCK_ID + '[data-pos="composer"]{height:26px;padding:0 7px;border-radius:10px;justify-content:flex-start;box-shadow:0 1px 6px rgba(15,23,42,0.06);}' +
-      '#' + DOCK_ID + '[data-pos="composer"] #' + METRICS_BTN_ID + '{flex:1;min-width:0;justify-content:flex-start;overflow:hidden;white-space:nowrap;}' +
-      '#' + DOCK_ID + '[data-narrow="1"] .agy-m-cache{display:none;}' +
-      '#' + DOCK_ID + '[data-tiny="1"] .agy-m-opt{display:none;}' +
+      '#' + DOCK_ID + '[data-pos="composer"]{' +
+      'position:relative;top:auto;right:auto;left:auto;z-index:2;flex-shrink:0;height:24px;padding:0 5px;margin-right:3px;' +
+      'border-radius:999px;background:rgba(148,163,184,0.09);border:1px solid var(--agy-line);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;font-size:11px;' +
+      '}' +
+      '#' + DOCK_ID + '[data-pos="composer"][data-mode="dark"]{background:rgba(148,163,184,0.1);}' +
+      '#' + DOCK_ID + '[data-pos="composer"] #' + PILL_ID + ',#' + DOCK_ID + '[data-pos="composer"] #' + METRICS_BTN_ID + '{height:20px;padding:0 5px;gap:4px;}' +
+      '#' + DOCK_ID + '[data-pos="composer"] .agy-dock-prog{left:8px;right:8px;height:1.5px;}' +
+      '#' + DOCK_ID + '[data-pos="composer"][data-tier="md"] .agy-t-md{display:none;}' +
+      '#' + DOCK_ID + '[data-pos="composer"][data-tier="sm"] .agy-t-md,#' + DOCK_ID + '[data-pos="composer"][data-tier="sm"] .agy-t-sm{display:none;}' +
+      '#' + DOCK_ID + '[data-pos="composer"][data-tier="xs"] .agy-t-md,#' + DOCK_ID + '[data-pos="composer"][data-tier="xs"] .agy-t-sm,#' + DOCK_ID + '[data-pos="composer"][data-tier="xs"] .agy-t-xs,#' + DOCK_ID + '[data-pos="composer"][data-tier="xs"] #' + PILL_ID + ',#' + DOCK_ID + '[data-pos="composer"][data-tier="xs"] .agy-d-sep{display:none;}' +
+      '#' + DOCK_ID + '[data-pos="composer_top"]{height:26px;padding:0 7px;border-radius:10px;justify-content:flex-start;box-shadow:0 1px 6px rgba(15,23,42,0.06);}' +
+      '#' + DOCK_ID + '[data-pos="composer_top"] #' + METRICS_BTN_ID + '{flex:1;min-width:0;justify-content:flex-start;overflow:hidden;white-space:nowrap;}' +
+      '#' + DOCK_ID + '[data-narrow="1"] .agy-t-md{display:none;}' +
+      '#' + DOCK_ID + '[data-tiny="1"] .agy-t-md,#' + DOCK_ID + '[data-tiny="1"] .agy-t-sm{display:none;}' +
       '#' + POPOVER_ID + '[data-pos="composer"]{animation:agyPopUp .14s ease;overflow-y:auto;}' +
       '.agy-dock-prog{position:absolute;left:10px;right:10px;bottom:0;height:2px;border-radius:2px;background:rgba(148,163,184,0.14);pointer-events:none;overflow:hidden;}' +
       '.agy-dock-prog-fill{height:100%;width:0;border-radius:2px;transition:width .35s ease,background .35s ease;}' +
@@ -1920,7 +2032,7 @@ export function buildClientScript(options = {}) {
       '#' + DOCK_ID + '[data-mode="dark"] .agy-m-quota{color:#c084fc;}' +
       '#' + DOCK_ID + '[data-mode="dark"] .agy-m-amber{color:#fbbf24;}' +
       '.agy-m-dim{color:var(--agy-mut);}' +
-      '@media (max-width:1120px){#' + DOCK_ID + ' .agy-m-opt{display:none;}}' +
+      '@media (max-width:1120px){#' + DOCK_ID + '[data-pos="topbar"] .agy-t-md,#' + DOCK_ID + '[data-pos="topbar"] .agy-t-sm{display:none;}}' +
       '#' + POPOVER_ID + '{' +
       'position:fixed;top:46px;right:204px;z-index:2147483001;width:396px;max-width:calc(100vw - 28px);-webkit-app-region:no-drag;' +
       'padding:14px 15px;border-radius:16px;border:1px solid var(--agy-line);background:var(--agy-pop);color:var(--agy-ink);' +
@@ -2097,6 +2209,7 @@ export function buildClientScript(options = {}) {
           for (let j = 0; j < m.addedNodes.length; j += 1) pendingNodes.add(m.addedNodes[j]);
         }
       }
+      if (dockEl && dockEl.isConnected === false) scheduleDockPosition();
       if (pendingNodes.size > 0) scheduleFlush();
     });
     observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTRS });
