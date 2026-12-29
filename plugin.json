@@ -1,7 +1,7 @@
 {
   "name": "agy-zh-prism",
-  "displayName": "Antigravity 光学主题与多号额度",
-  "description": "Antigravity 光学主题、代码审阅优化、实时吞吐监控与多号云端额度插件（内置可选中文汉化开关，零依赖不修改 app.asar）",
+  "displayName": "Antigravity 主题、监控与多号额度",
+  "description": "给 Antigravity 增加实时监控、多账号额度管理、主题配色、云端手机看板和可选中文界面（零依赖，不修改安装包）",
   "version": "1.0.0",
   "logo": "assets/logo.svg"
 }

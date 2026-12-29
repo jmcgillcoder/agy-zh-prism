@@ -1206,7 +1206,7 @@ export function buildClientScript(options = {}) {
     const expBtn = mk('button', 'agy-acc-pill' + (ledgerExpandAll ? ' is-on' : ''), ledgerExpandAll ? '收拢' : '展开');
     expBtn.type = 'button';
     expBtn.setAttribute('aria-pressed', ledgerExpandAll ? 'true' : 'false');
-    expBtn.title = ledgerExpandAll ? '切换为一屏多览摘要卡' : '展开所有账号完整双池条与 Token 明细';
+    expBtn.title = ledgerExpandAll ? '切回精简列表' : '展开全部账号的详细进度与 Token';
     expBtn.addEventListener('click', () => {
       ledgerExpandAll = !ledgerExpandAll;
       expandedAccId = null;
@@ -1515,7 +1515,7 @@ export function buildClientScript(options = {}) {
           famL.appendChild(mk('span', 'agy-acc-fam', g.label));
           const uVal = familyUsableLocal(g, acc.observedAt, nowMs);
           famHead.appendChild(famL);
-          if (uVal >= 0) famHead.appendChild(mk('span', 'agy-p-blbl', '瓶颈 ' + Math.round(uVal) + '%'));
+          if (uVal >= 0) famHead.appendChild(mk('span', 'agy-p-blbl', '可用 ' + Math.round(uVal) + '%'));
           col.appendChild(famHead);
 
           for (const [wk, wlbl] of [['fiveHour', '5H'], ['weekly', '周']]) {
@@ -1747,7 +1747,7 @@ export function buildClientScript(options = {}) {
 
   function renderAppearanceTab(container) {
     const tSec = mk('div', 'agy-set-sec');
-    tSec.appendChild(mk('div', 'agy-p-k', '光学主题（无损覆盖宿主变量，随时还原原生）'));
+    tSec.appendChild(mk('div', 'agy-p-k', '界面主题'));
     const tGrid = mk('div', 'agy-theme-grid');
     for (let i = 0; i < CFG.themeMeta.length; i += 1) {
       const tm = CFG.themeMeta[i];
@@ -1830,11 +1830,11 @@ export function buildClientScript(options = {}) {
       fSec.appendChild(row);
     };
 
-    addSwitch('界面中文汉化', '官方支持中文后可关闭，关闭后零监听开销', enabled, (v) => { setEnabled(v); renderPopover(); });
-    addSwitch('精简信息条', '仅保留速度与上下文，点击展开完整监控与多号', prefs.compactDock, (v) => { prefs.compactDock = v; savePrefs(); applyThemePrefs(); positionDock(); });
-    addSwitch('清爽行内 Diff', '翡翠/玫瑰柔和底色与 2.5px 左轨标识', prefs.cleanDiff, (v) => { prefs.cleanDiff = v; savePrefs(); applyThemePrefs(); });
-    addSwitch('长代码块吸顶与折叠', '>=24 行代码块自动加吸顶收起栏', prefs.codeCollapse, (v) => { prefs.codeCollapse = v; savePrefs(); applyThemePrefs(); });
-    addSwitch('防流式抢输入框焦点', '打字期间防止流式刷新偷走光标焦点', prefs.strictFocus, (v) => { prefs.strictFocus = v; savePrefs(); });
+    addSwitch('界面中文汉化', '不需要时可随时关闭，不影响其他功能', enabled, (v) => { setEnabled(v); renderPopover(); });
+    addSwitch('精简信息条', '底栏只保留速度和上下文，点开再看详情', prefs.compactDock, (v) => { prefs.compactDock = v; savePrefs(); applyThemePrefs(); positionDock(); });
+    addSwitch('清爽行内 Diff', '更清晰的增删行对比色', prefs.cleanDiff, (v) => { prefs.cleanDiff = v; savePrefs(); applyThemePrefs(); });
+    addSwitch('长代码块折叠', '超过 24 行的代码块支持一键收起', prefs.codeCollapse, (v) => { prefs.codeCollapse = v; savePrefs(); applyThemePrefs(); });
+    addSwitch('输入时不抢焦点', '回复生成期间不抢走输入框光标', prefs.strictFocus, (v) => { prefs.strictFocus = v; savePrefs(); });
     container.appendChild(fSec);
   }
 
@@ -1910,7 +1910,7 @@ export function buildClientScript(options = {}) {
     if (activeTab === 'accounts') {
       renderAccountsTab(popoverEl);
       const footAcc = mk('div', 'agy-p-foot');
-      footAcc.appendChild(mk('span', 'agy-p-s', '点击邮箱即复制 · 仅新增调用计入 Token'));
+      footAcc.appendChild(mk('span', 'agy-p-s', '点邮箱复制 · 切号不重复统计 Token'));
       const accActs = mk('div', 'agy-p-acts');
       if (currentCloudStatus?.configured) {
         const syncAccBtn = mk('button', 'agy-p-btn', cloudBusy ? '同步中…' : '同步云端');
@@ -1931,7 +1931,7 @@ export function buildClientScript(options = {}) {
     if (activeTab === 'cloud') {
       renderCloudTab(popoverEl);
       const footC = mk('div', 'agy-p-foot');
-      footC.appendChild(mk('span', 'agy-p-s', '密钥仅存本机 0600 文件，绝不上传第三方'));
+      footC.appendChild(mk('span', 'agy-p-s', '密钥只保存在本机，不会传给第三方'));
       const closeBtnC = mk('button', 'agy-p-btn', '收起');
       closeBtnC.type = 'button';
       closeBtnC.addEventListener('click', () => { popoverOpen = false; renderPopover(); });

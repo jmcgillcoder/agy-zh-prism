@@ -9,7 +9,7 @@ crons = ["*/15 * * * *"]
 # 任选其一即可（直接复用你现有的 D1 数据库，或改用 KV）：
 # [[d1_databases]]
 # binding = "DB"
-# database_name = "quota-memory"
+# database_name = "agy-quota"
 # database_id = "<你的 D1 database_id>"
 
 # [[kv_namespaces]]
